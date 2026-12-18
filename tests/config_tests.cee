@@ -1,0 +1,346 @@
+// Credentials, the shared files, the configuration's region and endpoints, and the XML reader. The files are
+// written to a temporary directory; every key is made up.
+
+const CREDENTIALS_FILE: StringView = """
+    # Made-up keys for the tests.
+    [default]
+    aws_access_key_id = AKIDDEFAULTFAKE00001
+    aws_secret_access_key = defaultFakeSecret/0000000000000000000000
+
+    [work]
+    aws_access_key_id=AKIDWORKFAKE00000002
+    aws_secret_access_key=workFakeSecret+0000000000000000000000000 ; a comment
+    aws_session_token = FAKETOKEN//work==
+
+    [half]
+    aws_access_key_id = AKIDHALFFAKE00000003
+    """;
+
+const CONFIG_FILE: StringView = """
+    [default]
+    region = eu-central-1
+
+    [profile work]
+    region = ap-southeast-2
+    aws_access_key_id = AKIDIGNOREDFAKE00009
+    services = local
+    s3 =
+      addressing_style = path
+      max_concurrent_requests = 4
+    endpoint_url = http://127.0.0.1:4566
+
+    [profile assumed]
+    role_arn = arn:aws:iam::123456789012:role/fake
+    source_profile = default
+
+    [services local]
+    sqs =
+      endpoint_url = http://127.0.0.1:9324
+    s3 =
+      endpoint_url = http://127.0.0.1:9000
+
+    [sso-session corp]
+    sso_region = us-east-1
+    """;
+
+/// The two files, written to a new temporary directory, which goes when this does.
+struct SharedFiles {
+    dir: String;
+    credentials: String;
+    config: String;
+
+    drop {
+        let _ = File.remove(this.credentials.view());
+        let _ = File.remove(this.config.view());
+        let _ = Directory.remove(this.dir.view());
+    }
+}
+
+fn writeFile(dir: StringView, name: StringView, text: StringView) -> String {
+    var path = String.from(dir)!;
+    path.append("/")!;
+    path.append(name)!;
+    var file = File.create(path.view())!;
+    file.write(text.bytes())!;
+    return path;
+}
+
+fn sharedFiles() -> SharedFiles {
+    let dir = Directory.temporary()!;
+    let credentials = writeFile(dir.view(), "credentials", CREDENTIALS_FILE);
+    let config = writeFile(dir.view(), "config", CONFIG_FILE);
+    return SharedFiles { dir: dir, credentials: credentials, config: config };
+}
+
+fn resolved(provider: borrow CredentialsProvider) -> Result<Credentials, TestFailure> => match (provider.resolve()) {
+    Ok(c) => Ok(c),
+    Err(e) => Err(TestFailure.create(errorText(e).view())),
+};
+
+@test
+fn sharedFilesAreParsed() -> Result<void, TestFailure> {
+    let paths = sharedFiles();
+    let files = ProfileFiles.load(paths.credentials.view(), paths.config.view())!;
+    Check.equalText("AKIDDEFAULTFAKE00001", files.value("default", "aws_access_key_id") ?? "")?;
+    Check.equalText("eu-central-1", files.value("default", "region") ?? "")?;
+    // The credentials file's keys win over the config file's.
+    Check.equalText("AKIDWORKFAKE00000002", files.value("work", "aws_access_key_id") ?? "")?;
+    Check.equalText("workFakeSecret+0000000000000000000000000", files.value("work", "aws_secret_access_key") ?? "")?;
+    Check.equalText("ap-southeast-2", files.value("work", "region") ?? "")?;
+    Check.equalText("path", files.value("work", "s3.addressing_style") ?? "")?;
+    Check.equalText("4", files.value("work", "s3.max_concurrent_requests") ?? "")?;
+    Check.equalText("http://127.0.0.1:9324", files.endpointUrl("work", "sqs")! ?? "")?;
+    Check.equalText("http://127.0.0.1:9000", files.endpointUrl("work", "s3")! ?? "")?;
+    // A service the `services` section leaves out takes the profile's own `endpoint_url`.
+    Check.equalText("http://127.0.0.1:4566", files.endpointUrl("work", "sesv2")! ?? "")?;
+    Check.isTrue(files.section("sso-session", "corp").isSome(), "the sso-session section")?;
+    Check.isTrue(files.value("corp", "sso_region").isNull(), "an sso-session is not a profile")?;
+    Check.isTrue(files.value("nobody", "region").isNull(), "no such profile")?;
+    return Ok();
+}
+
+@test
+fn aMissingFileIsEmpty() -> Result<void, TestFailure> {
+    let dir = Directory.temporary()!;
+    var nowhere = String.from(dir.view())!;
+    nowhere.append("/none")!;
+    let files = ProfileFiles.load(nowhere.view(), nowhere.view())!;
+    let _ = Directory.remove(dir.view());
+    return Check.isTrue(files.value("default", "region").isNull(), "nothing read");
+}
+
+@test
+fn aProfileGivesCredentials() -> Result<void, TestFailure> {
+    let paths = sharedFiles();
+    var provider = CredentialsProvider.chain();
+    provider.addProfileFiles("work", paths.credentials.view(), paths.config.view())!;
+    let c = resolved(provider)?;
+    Check.equalText("AKIDWORKFAKE00000002", c.accessKeyId.view())?;
+    Check.equalText("workFakeSecret+0000000000000000000000000", c.secretAccessKey.view())?;
+    Check.equalText("FAKETOKEN//work==", c.token() ?? "")?;
+    var defaults = CredentialsProvider.chain();
+    defaults.addProfileFiles("default", paths.credentials.view(), paths.config.view())!;
+    let d = resolved(defaults)?;
+    Check.equalText("AKIDDEFAULTFAKE00001", d.accessKeyId.view())?;
+    return Check.isTrue(d.token().isNull(), "no session token");
+}
+
+@test
+fn theChainFallsThroughToTheNextSource() -> Result<void, TestFailure> {
+    let paths = sharedFiles();
+    var provider = CredentialsProvider.chain();
+    provider.addProfileFiles("nobody", paths.credentials.view(), paths.config.view())!;
+    provider.addFixed(Credentials.create("AKIDFIXEDFAKE0000004", "fixedFakeSecret")!)!;
+    let c = resolved(provider)?;
+    Check.equalText("AKIDFIXEDFAKE0000004", c.accessKeyId.view())?;
+    let empty = CredentialsProvider.chain();
+    match (empty.resolve()) {
+        Ok(_) => { return Check.fail("an empty chain gave credentials"); }
+        Err(AwsError.Credentials(_)) => {}
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+fn refused(paths: borrow SharedFiles, profile: StringView, expected: StringView) -> Result<void, TestFailure> {
+    var provider = CredentialsProvider.chain();
+    provider.addProfileFiles(profile, paths.credentials.view(), paths.config.view())!;
+    // A profile that is there but unusable stops the chain: a later source would hide the mistake.
+    provider.addFixed(Credentials.create("AKIDFIXEDFAKE0000004", "fixedFakeSecret")!)!;
+    match (provider.resolve()) {
+        Ok(_) => { return Check.fail("an unusable profile gave credentials"); }
+        Err(AwsError.Credentials(text)) => {
+            return Check.isTrue(text.view().contains(expected), text.view());
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+}
+
+@test
+fn unusableProfilesAreRefused() -> Result<void, TestFailure> {
+    let paths = sharedFiles();
+    refused(paths, "assumed", "does not support")?;
+    return refused(paths, "half", "only one of");
+}
+
+/// The variables the configuration reads, cleared so that the machine's own settings play no part.
+const VARIABLES: [StringView; 13] = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SECRET_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_SQS",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_ENDPOINT_URL_SESV2",
+    "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
+    "AWS_SHARED_CREDENTIALS_FILE",
+];
+
+fn clearVariables() {
+    for (name in VARIABLES[..]) {
+        let _ = Environment.removeVariable(name);
+    }
+}
+
+fn set(name: StringView, value: StringView) {
+    Environment.setVariable(name, value)!;
+}
+
+fn configOf(files: borrow ProfileFiles, profile: StringView) -> Result<AwsConfig, TestFailure> =>
+    match (AwsConfig.fromFiles(files, profile, Credentials.create("AKIDFAKE", "fake")!)) {
+        Ok(c) => Ok(c),
+        Err(e) => Err(TestFailure.create(errorText(e).view())),
+    };
+
+fn endpointOf(config: borrow AwsConfig, service: StringView, prefix: StringView) -> String => config.endpointFor(service, prefix)!;
+
+/// One test for everything that reads the environment, so that no other test sees it change.
+@test
+fn theEnvironmentGivesCredentialsRegionAndEndpoints() -> Result<void, TestFailure> {
+    clearVariables();
+    let outcome = environmentScenario();
+    clearVariables();
+    return outcome;
+}
+
+fn environmentScenario() -> Result<void, TestFailure> {
+    var environment = CredentialsProvider.chain();
+    environment.addEnvironment()!;
+    match (environment.resolve()) {
+        Ok(_) => { return Check.fail("credentials without the variables"); }
+        Err(_) => {}
+    }
+    set("AWS_ACCESS_KEY_ID", "AKIDENVFAKE000000005");
+    set("AWS_SECRET_ACCESS_KEY", "envFakeSecret");
+    set("AWS_SESSION_TOKEN", "envFakeToken");
+    let c = resolved(environment)?;
+    Check.equalText("AKIDENVFAKE000000005", c.accessKeyId.view())?;
+    Check.equalText("envFakeSecret", c.secretAccessKey.view())?;
+    Check.equalText("envFakeToken", c.token() ?? "")?;
+
+    let paths = sharedFiles();
+    let files = ProfileFiles.load(paths.credentials.view(), paths.config.view())!;
+    // The profile's region, endpoints and addressing style.
+    let work = configOf(files, "work")?;
+    Check.equalText("ap-southeast-2", work.region.view())?;
+    Check.isTrue(work.s3PathStyle, "path style")?;
+    Check.equalText("http://127.0.0.1:9324", endpointOf(work, "sqs", "sqs").view())?;
+    Check.equalText("http://127.0.0.1:9000", endpointOf(work, "s3", "s3").view())?;
+    Check.equalText("http://127.0.0.1:4566", endpointOf(work, "sesv2", "email").view())?;
+    // No profile: us-east-1 and AWS's own endpoints.
+    let plain = configOf(files, "nobody")?;
+    Check.equalText("us-east-1", plain.region.view())?;
+    Check.equalText("https://sqs.us-east-1.amazonaws.com", endpointOf(plain, "sqs", "sqs").view())?;
+    Check.equalText("https://email.us-east-1.amazonaws.com", endpointOf(plain, "sesv2", "email").view())?;
+    // The variables win over the profile.
+    set("AWS_DEFAULT_REGION", "us-west-1");
+    Check.equalText("us-west-1", configOf(files, "work")?.region.view())?;
+    set("AWS_REGION", "cn-north-1");
+    set("AWS_ENDPOINT_URL_SQS", "http://127.0.0.1:1111/");
+    set("AWS_ENDPOINT_URL", "http://127.0.0.1:2222");
+    let overridden = configOf(files, "work")?;
+    Check.equalText("cn-north-1", overridden.region.view())?;
+    Check.equalText("http://127.0.0.1:1111", endpointOf(overridden, "sqs", "sqs").view())?;
+    Check.equalText("http://127.0.0.1:9000", endpointOf(overridden, "s3", "s3").view())?;
+    Check.equalText("http://127.0.0.1:2222", endpointOf(overridden, "sesv2", "email").view())?;
+    // AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: AWS's own endpoints again (in China, under amazonaws.com.cn).
+    set("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true");
+    let ignoring = configOf(files, "work")?;
+    Check.equalText("https://sqs.cn-north-1.amazonaws.com.cn", endpointOf(ignoring, "sqs", "sqs").view())?;
+    return Ok();
+}
+
+@test
+fn aRegionMustLookLikeOne() -> Result<void, TestFailure> {
+    match (AwsConfig.create("us-east-1/../x", Credentials.create("AKIDFAKE", "fake")!)) {
+        Ok(_) => { return Check.fail("a region with '/' was taken"); }
+        Err(_) => {}
+    }
+    let r2 = AwsConfig.create("auto", Credentials.create("AKIDFAKE", "fake")!);
+    return Check.isTrue(r2.isOk(), "R2's region 'auto'");
+}
+
+@test
+fn retriesBackOffWithinTheirCeiling() -> Result<void, TestFailure> {
+    let retry = RetryConfig.standard();
+    Check.equalU64(1000, retry.ceiling(1))?;
+    Check.equalU64(2000, retry.ceiling(2))?;
+    Check.equalU64(16000, retry.ceiling(5))?;
+    Check.equalU64(20000, retry.ceiling(6))?;
+    Check.equalU64(20000, retry.ceiling(40))?;
+    return Check.equalU64(1, RetryConfig.never().maxAttempts as u64);
+}
+
+fn parsed(text: StringView) -> Result<XmlElement, TestFailure> => match (Xml.parse(text.bytes())) {
+    Ok(root) => Ok(root),
+    Err(_) => Err(TestFailure.create("the XML wasn't read")),
+};
+
+@test
+fn xmlIsRead() -> Result<void, TestFailure> {
+    let root = parsed(
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!-- a comment -->
+        <s3:Result xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/" kind='list'>
+          <Key>a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos; &#233;&#x20AC;</Key>
+          <Empty/>
+          <Data><![CDATA[<raw> & text]]></Data>
+          <Item><Name>one</Name></Item>
+          <Item><Name>two</Name></Item>
+        </s3:Result>
+        """,
+    )?;
+    Check.equalText("Result", root.name.view())?;
+    Check.equalText("a & b <c> \"d\" 'e' é€", root.textOf("Key"))?;
+    Check.equalText("", root.childText("Empty") ?? "<missing>")?;
+    Check.equalText("<raw> & text", root.textOf("Data"))?;
+    Check.isTrue(root.childText("Nothing").isNull(), "no such child")?;
+    var names = String.create();
+    for (item in root.children.view()) {
+        if (item.name.view() == "Item") {
+            names.append(item.textOf("Name"))!;
+            names.append(";")!;
+        }
+    }
+    return Check.equalText("one;two;", names.view());
+}
+
+@test
+fn badXmlIsRefused() -> Result<void, TestFailure> {
+    let doctype = Xml.parse("<!DOCTYPE x [<!ENTITY a \"aaaa\">]><x>&a;</x>".bytes());
+    match (doctype) {
+        Err(XmlError.Doctype) => {}
+        _ => { return Check.fail("a DOCTYPE was read"); }
+    }
+    let mismatched = Xml.parse("<a><b></a></b>".bytes());
+    match (mismatched) {
+        Err(XmlError.Malformed) => {}
+        _ => { return Check.fail("mismatched tags were read"); }
+    }
+    let unclosed = Xml.parse("<a><b>".bytes());
+    match (unclosed) {
+        Err(XmlError.Malformed) => {}
+        _ => { return Check.fail("unclosed tags were read"); }
+    }
+    var deep = String.create();
+    for (i in 0..100) {
+        deep.append("<d>")!;
+    }
+    match (Xml.parse(deep.bytes())) {
+        Err(XmlError.TooDeep) => {}
+        _ => { return Check.fail("100 levels were read"); }
+    }
+    return Ok();
+}
+
+@test
+fn xmlIsWrittenEscaped() -> Result<void, TestFailure> {
+    var out = String.create();
+    Xml.appendElement(mut out, "Key", "a<b>&\"c\"'d'")!;
+    return Check.equalText("<Key>a&lt;b&gt;&amp;&quot;c&quot;&apos;d&apos;</Key>", out.view());
+}
