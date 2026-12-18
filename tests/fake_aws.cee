@@ -222,9 +222,13 @@ fn writeResponse(stream: borrow mut TcpStream, response: FakeResponse) {
         out.append(h.value.view())!;
         out.append("\r\n")!;
     }
-    out.append("Content-Length: ")!;
-    out.appendNumber(response.body.length)!;
-    out.append("\r\nConnection: close\r\n\r\n")!;
+    // A scripted `Content-Length` stands (an answer to `HEAD` gives the object's length and no body).
+    if (Pairs.find(response.headers.view(), "content-length").isNull()) {
+        out.append("Content-Length: ")!;
+        out.appendNumber(response.body.length)!;
+        out.append("\r\n")!;
+    }
+    out.append("Connection: close\r\n\r\n")!;
     let _ = stream.write(out.bytes());
     let _ = stream.write(response.body.view());
 }

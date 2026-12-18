@@ -264,8 +264,14 @@ public struct SigV4 {
         seconds: i64,
     ) -> Result<Signature, AllocError> {
         let date = amzDate(seconds)?;
-        let payload = if (options.s3 && options.unsignedPayload) String.from(UNSIGNED_PAYLOAD)?
-            else sha256Hex(request.body.view())?;
+        // An S3 request may carry its own `x-amz-content-sha256` (`UNSIGNED-PAYLOAD`, or a hash computed while the
+        // body was read), which is what is signed.
+        let given = if (options.s3) Pairs.find(request.headers.view(), "x-amz-content-sha256") else null;
+        let payload = match (given) {
+            Some(g) => String.from(g)?,
+            null => if (options.s3 && options.unsignedPayload) String.from(UNSIGNED_PAYLOAD)?
+                else sha256Hex(request.body.view())?,
+        };
         var fields = Pairs.cloneAll(request.headers.view())?;
         if (Pairs.find(fields.view(), "x-amz-date").isNull()) {
             fields.push(Pair.of("X-Amz-Date", date.view())?)?;

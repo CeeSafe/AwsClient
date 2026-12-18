@@ -1,0 +1,528 @@
+// The S3 client end to end, against the fake AWS of fake_aws.cee (an IP endpoint, so path-style addressing), and
+// its addressing and presigned URLs against AWS's documented example.
+import ceetls_web.TlsConfig;
+import encoding.Base64;
+import httpclient.Method;
+
+fn s3Server(responses: Vector<FakeResponse>) -> FakeAws => FakeAws.start(responses, "s3", true);
+
+fn bodyText(body: borrow Vector<u8>) -> StringView => StringView.fromUtf8(body.view()) ?? "<not UTF-8>";
+
+async fn putOne(config: borrow AwsConfig) -> Result<S3PutResult, AwsError> {
+    let s3 = S3Client.withTls(config, null)?;
+    var options = S3PutOptions.none();
+    options.contentType("image/jpeg")?;
+    options.cacheControl("max-age=60")?;
+    options.acl("public-read")?;
+    options.metadata("owner", "ada")?;
+    return await s3.putObject("photos", "2026/a b+c.jpg", "jpeg bytes".bytes(), options);
+}
+
+@test
+fn s3ClientPutObject() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(FakeResponse.xml(200, "").with("ETag", "\"9b2cf535f27731c974343645a3985328\"").with("x-amz-version-id", "v-7"))!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(putOne(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    Check.equalText("PUT", seen[0].method.view())?;
+    Check.equalText("/photos/2026/a%20b%2Bc.jpg", seen[0].path.view())?;
+    Check.equalText("image/jpeg", seen[0].header("Content-Type"))?;
+    Check.equalText("max-age=60", seen[0].header("Cache-Control"))?;
+    Check.equalText("public-read", seen[0].header("x-amz-acl"))?;
+    Check.equalText("ada", seen[0].header("x-amz-meta-owner"))?;
+    Check.equalText("jpeg bytes", seen[0].bodyText())?;
+    let hash = sha256Hex("jpeg bytes".bytes())!;
+    Check.equalText(hash.view(), seen[0].header("x-amz-content-sha256"))?;
+    Check.equalText("", seen[0].signature.view())?;
+    match (outcome) {
+        Ok(put) => {
+            Check.equalText("\"9b2cf535f27731c974343645a3985328\"", put.etag.view())?;
+            Check.equalText("v-7", put.versionId.view())?;
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn getRange(config: borrow AwsConfig) -> Result<S3Object, AwsError> {
+    let s3 = S3Client.withTls(config, null)?;
+    var options = S3GetOptions.none();
+    options.range(0, Some(9))?;
+    options.ifMatch("\"abc\"")?;
+    options.versionId("v-2")?;
+    return await s3.getObject("docs", "notes/today.txt", options);
+}
+
+@test
+fn s3GetObjectRange() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(
+        FakeResponse.of(206, "0123456789")
+            .with("Content-Type", "text/plain")
+            .with("Content-Range", "bytes 0-9/443")
+            .with("ETag", "\"abc\"")
+            .with("Last-Modified", "Wed, 12 Oct 2009 17:50:00 GMT")
+            .with("x-amz-meta-Author", "ada"),
+    )!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(getRange(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    Check.equalText("GET", seen[0].method.view())?;
+    Check.equalText("/docs/notes/today.txt", seen[0].path.view())?;
+    Check.equalText("bytes=0-9", seen[0].header("Range"))?;
+    Check.equalText("\"abc\"", seen[0].header("If-Match"))?;
+    Check.equalText("v-2", seen[0].param("versionId").view())?;
+    Check.equalText(EMPTY_SHA256, seen[0].header("x-amz-content-sha256"))?;
+    Check.equalText("", seen[0].signature.view())?;
+    match (outcome) {
+        Ok(object) => {
+            Check.equalU64(206, object.status as u64)?;
+            Check.equalText("0123456789", bodyText(object.body))?;
+            Check.equalText("bytes 0-9/443", object.contentRange.view())?;
+            Check.equalU64(10, object.metadata.contentLength)?;
+            Check.equalText("text/plain", object.metadata.contentType.view())?;
+            Check.isTrue(object.metadata.lastModified == Some(1255369800), "object.metadata.lastModified == Some(1255369800)")?;
+            Check.equalU64(1, object.metadata.metadata.length as u64)?;
+            Check.equalText("author", object.metadata.metadata[0].name.view())?;
+            Check.equalText("ada", object.metadata.metadata[0].value.view())?;
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn getWhole(config: borrow AwsConfig) -> Result<S3Object, AwsError> {
+    let s3 = S3Client.withTls(config, null)?;
+    return await s3.getObject("docs", "gone.txt", S3GetOptions.none());
+}
+
+@test
+fn s3MissingKeyAfterSlowDown() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(
+        FakeResponse.xml(
+            503,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><RequestId>R1</RequestId></Error>",
+        ),
+    )!;
+    responses.push(
+        FakeResponse.xml(
+            404,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>gone.txt</Key><RequestId>4442587FB7D0A2F9</RequestId></Error>",
+        ),
+    )!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(getWhole(config));
+    let seen = server.finish();
+    Check.equalU64(2, seen.length as u64)?;
+    signaturesOk(seen)?;
+    match (outcome) {
+        Ok(_) => { return Check.fail("a missing key was read"); }
+        Err(e) => {
+            Check.equalText("NoSuchKey", e.code())?;
+            Check.equalU64(404, e.status() as u64)?;
+            Check.isTrue(e.isNotFound(), "e.isNotFound()")?;
+            Check.equalText("The specified key does not exist.", e.message())?;
+            Check.equalText("s3req-1", e.requestId())?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn s3PreconditionFailedIsNotRetried() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(
+        FakeResponse.xml(
+            412,
+            "<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message><Condition>If-Match</Condition></Error>",
+        ),
+    )!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(getRange(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    match (outcome) {
+        Ok(_) => { return Check.fail("a failed precondition read the object"); }
+        Err(e) => {
+            Check.equalText("PreconditionFailed", e.code())?;
+            Check.equalU64(412, e.status() as u64)?;
+        }
+    }
+    return Ok();
+}
+
+async fn headTwice(config: borrow AwsConfig) -> Result<S3ObjectMetadata, AwsError> {
+    let s3 = S3Client.withTls(config, null)?;
+    let metadata = await s3.headObject("docs", "a.txt")?;
+    if (await s3.objectExists("docs", "missing.txt")?) {
+        return Err(AwsError.response("a missing object exists"));
+    }
+    return Ok(metadata);
+}
+
+@test
+fn s3HeadObjectAndAMissingOne() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(
+        FakeResponse.of(200, "")
+            .with("Content-Length", "443")
+            .with("Content-Type", "application/pdf")
+            .with("ETag", "\"e1\"")
+            .with("Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT")
+            .with("x-amz-storage-class", "STANDARD_IA"),
+    )!;
+    // A `HEAD` answer has no body: the error is in the status alone.
+    responses.push(FakeResponse.of(404, "").with("x-amz-request-id", "H404"))!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(headTwice(config));
+    let seen = server.finish();
+    Check.equalU64(2, seen.length as u64)?;
+    Check.equalText("HEAD", seen[0].method.view())?;
+    Check.equalText("/docs/missing.txt", seen[1].path.view())?;
+    signaturesOk(seen)?;
+    match (outcome) {
+        Ok(m) => {
+            Check.equalU64(443, m.contentLength)?;
+            Check.equalText("application/pdf", m.contentType.view())?;
+            Check.equalText("\"e1\"", m.etag.view())?;
+            Check.equalText("STANDARD_IA", m.storageClass.view())?;
+            Check.isTrue(m.lastModified == Some(784111777), "m.lastModified == Some(784111777)")?;
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn deleteSome(config: borrow AwsConfig) -> Result<S3DeleteResult, AwsError> {
+    let s3 = S3Client.withTls(config, null)?;
+    await s3.deleteObject("docs", "one.txt")?;
+    return await s3.deleteObjects("docs", ["a&b.txt", "locked.txt"][..], false);
+}
+
+@test
+fn s3DeleteObjectAndObjects() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(FakeResponse.of(204, ""))!;
+    responses.push(
+        FakeResponse.xml(
+            200,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Deleted><Key>a&amp;b.txt</Key></Deleted><Error><Key>locked.txt</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error></DeleteResult>",
+        ),
+    )!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(deleteSome(config));
+    let seen = server.finish();
+    Check.equalU64(2, seen.length as u64)?;
+    Check.equalText("DELETE", seen[0].method.view())?;
+    Check.equalText("/docs/one.txt", seen[0].path.view())?;
+    Check.equalText("POST", seen[1].method.view())?;
+    Check.equalText("/docs/", seen[1].path.view())?;
+    Check.equalText("delete=", seen[1].query.view())?;
+    let body = seen[1].bodyText();
+    Check.isTrue(body.contains("<Object><Key>a&amp;b.txt</Key></Object><Object><Key>locked.txt</Key></Object>"), "body.contains('<Object><Key>a&amp;b.txt</Key></Object><Ob...")?;
+    Check.isTrue(!body.contains("<Quiet>"), "!body.contains('<Quiet>')")?;
+    var md5 = Md5.create();
+    md5.update(seen[1].body.view());
+    let digest = md5.finish();
+    var expected = Vector<u8>.create();
+    Base64.encode(digest[..], mut expected)!;
+    Check.equalText(StringView.fromUtf8(expected.view()) ?? "", seen[1].header("Content-MD5"))?;
+    signaturesOk(seen)?;
+    match (outcome) {
+        Ok(result) => {
+            Check.equalU64(1, result.deleted.length as u64)?;
+            Check.equalText("a&b.txt", result.deleted[0].view())?;
+            Check.equalU64(1, result.errors.length as u64)?;
+            Check.equalText("locked.txt", result.errors[0].key.view())?;
+            Check.equalText("AccessDenied", result.errors[0].code.view())?;
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn copyOne(config: borrow AwsConfig) -> Result<S3CopyResult, AwsError> {
+    let s3 = S3Client.withTls(config, null)?;
+    var options = S3PutOptions.none();
+    options.contentType("text/markdown")?;
+    return await s3.copyObjectWith("src", "drafts/a b.md", "dst", "final/a.md", options, true);
+}
+
+@test
+fn s3CopyObjectRetriesAnErrorIn200() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    // S3 may fail a copy after it answered 200: the error is in the body.
+    responses.push(
+        FakeResponse.xml(
+            200,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>",
+        ),
+    )!;
+    responses.push(
+        FakeResponse.xml(
+            200,
+            "<CopyObjectResult><LastModified>2009-10-12T17:50:30.000Z</LastModified><ETag>\"9b2cf535f27731c974343645a3985328\"</ETag></CopyObjectResult>",
+        ),
+    )!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(copyOne(config));
+    let seen = server.finish();
+    Check.equalU64(2, seen.length as u64)?;
+    Check.equalText("PUT", seen[1].method.view())?;
+    Check.equalText("/dst/final/a.md", seen[1].path.view())?;
+    Check.equalText("/src/drafts/a%20b.md", seen[1].header("x-amz-copy-source"))?;
+    Check.equalText("REPLACE", seen[1].header("x-amz-metadata-directive"))?;
+    Check.equalText("text/markdown", seen[1].header("Content-Type"))?;
+    signaturesOk(seen)?;
+    match (outcome) {
+        Ok(copy) => {
+            Check.equalText("\"9b2cf535f27731c974343645a3985328\"", copy.etag.view())?;
+            Check.isTrue(copy.lastModified == Some(1255369830), "copy.lastModified == Some(1255369830)")?;
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn listAll(config: borrow AwsConfig) -> Result<S3ListPage, AwsError> {
+    let s3 = S3Client.withTls(config, null)?;
+    var options = S3ListOptions.under("logs/", "/")?;
+    options.maxKeys = Some(2);
+    return await s3.listAllObjects("archive", options);
+}
+
+@test
+fn s3ListObjectsV2Pages() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(
+        FakeResponse.xml(
+            200,
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>archive</Name><Prefix>logs%2F</Prefix><KeyCount>2</KeyCount><MaxKeys>2</MaxKeys>
+              <Delimiter>%2F</Delimiter><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated>
+              <NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken>
+              <Contents>
+                <Key>logs%2Fa+b.txt</Key><LastModified>2026-12-01T10:00:00.000Z</LastModified>
+                <ETag>&quot;e1&quot;</ETag><Size>12</Size><StorageClass>STANDARD</StorageClass>
+              </Contents>
+              <CommonPrefixes><Prefix>logs%2F2026%2F</Prefix></CommonPrefixes>
+            </ListBucketResult>
+            """,
+        ),
+    )!;
+    responses.push(
+        FakeResponse.xml(
+            200,
+            """
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>archive</Name><KeyCount>1</KeyCount><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>
+              <Contents><Key>logs%2F%C3%A9t%C3%A9.txt</Key><Size>5</Size><ETag>"e2"</ETag></Contents>
+            </ListBucketResult>
+            """,
+        ),
+    )!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(listAll(config));
+    let seen = server.finish();
+    Check.equalU64(2, seen.length as u64)?;
+    Check.equalText("/archive/", seen[0].path.view())?;
+    Check.equalText("2", seen[0].param("list-type").view())?;
+    Check.equalText("url", seen[0].param("encoding-type").view())?;
+    Check.equalText("logs/", seen[0].param("prefix").view())?;
+    Check.equalText("/", seen[0].param("delimiter").view())?;
+    Check.equalText("2", seen[0].param("max-keys").view())?;
+    Check.equalText("<missing>", seen[0].param("continuation-token").view())?;
+    Check.equalText("1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=", seen[1].param("continuation-token").view())?;
+    // The token holds `/`, `+` and `=`, which go encoded.
+    Check.isTrue(seen[1].query.view().contains("continuation-token=1ueGcxLPRx1Tr%2FXYExHnhbYLgveDs2J%2Fwm36Hy4vbOwM%3D"), "seen[1].query.view().contains('continuation-token=1ueGcxL...")?;
+    signaturesOk(seen)?;
+    match (outcome) {
+        Ok(all) => {
+            Check.equalU64(2, all.objects.length as u64)?;
+            Check.equalText("logs/a b.txt", all.objects[0].key.view())?;
+            Check.equalU64(12, all.objects[0].size)?;
+            Check.equalText("\"e1\"", all.objects[0].etag.view())?;
+            Check.isTrue(all.objects[0].lastModified == Some(1796119200), "all.objects[0].lastModified == Some(1796119200)")?;
+            Check.equalText("logs/été.txt", all.objects[1].key.view())?;
+            Check.equalU64(1, all.commonPrefixes.length as u64)?;
+            Check.equalText("logs/2026/", all.commonPrefixes[0].view())?;
+            Check.equalU64(3, all.keyCount as u64)?;
+            Check.isTrue(!all.isTruncated, "!all.isTruncated")?;
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn multipart(config: borrow AwsConfig) -> Result<S3PutResult, AwsError> {
+    let s3 = S3Client.withTls(config, null)?;
+    var options = S3PutOptions.none();
+    options.contentType("video/mp4")?;
+    let id = await s3.createMultipartUpload("media", "big.mp4", options)?;
+    let first = await s3.uploadPart("media", "big.mp4", id.view(), 1, "part one".bytes())?;
+    let second = await s3.uploadPart("media", "big.mp4", id.view(), 2, "part two".bytes())?;
+    var parts = Vector<S3CompletedPart>.create();
+    parts.push(S3CompletedPart.of(1, first.view())?)?;
+    parts.push(S3CompletedPart.of(2, second.view())?)?;
+    let done = await s3.completeMultipartUpload("media", "big.mp4", id.view(), parts.view())?;
+    await s3.abortMultipartUpload("media", "other.mp4", "upload-2")?;
+    return Ok(done);
+}
+
+@test
+fn s3MultipartUpload() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(
+        FakeResponse.xml(
+            200,
+            "<InitiateMultipartUploadResult><Bucket>media</Bucket><Key>big.mp4</Key><UploadId>VXBsb2FkIElE.x~1</UploadId></InitiateMultipartUploadResult>",
+        ),
+    )!;
+    responses.push(FakeResponse.of(200, "").with("ETag", "\"p1\""))!;
+    responses.push(FakeResponse.of(200, "").with("ETag", "\"p2\""))!;
+    responses.push(
+        FakeResponse.xml(
+            200,
+            "<CompleteMultipartUploadResult><Location>http://x/media/big.mp4</Location><Bucket>media</Bucket><Key>big.mp4</Key><ETag>\"3858f62230ac3c915f300c664312c11f-2\"</ETag></CompleteMultipartUploadResult>",
+        ),
+    )!;
+    responses.push(FakeResponse.of(204, ""))!;
+    let server = s3Server(responses);
+    let config = server.config();
+    let outcome = Async.run(multipart(config));
+    let seen = server.finish();
+    Check.equalU64(5, seen.length as u64)?;
+    Check.equalText("POST", seen[0].method.view())?;
+    Check.equalText("uploads=", seen[0].query.view())?;
+    Check.equalText("video/mp4", seen[0].header("Content-Type"))?;
+    Check.equalText("PUT", seen[1].method.view())?;
+    Check.equalText("1", seen[1].param("partNumber").view())?;
+    Check.equalText("VXBsb2FkIElE.x~1", seen[1].param("uploadId").view())?;
+    Check.equalText("part one", seen[1].bodyText())?;
+    Check.equalText("2", seen[2].param("partNumber").view())?;
+    Check.equalText("POST", seen[3].method.view())?;
+    Check.equalText("VXBsb2FkIElE.x~1", seen[3].param("uploadId").view())?;
+    Check.isTrue(
+        seen[3].bodyText().contains(
+            "<Part><PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag></Part>",
+        ),
+        "the parts in the completion",
+    )?;
+    Check.equalText("DELETE", seen[4].method.view())?;
+    Check.equalText("/media/other.mp4", seen[4].path.view())?;
+    Check.equalText("upload-2", seen[4].param("uploadId").view())?;
+    signaturesOk(seen)?;
+    match (outcome) {
+        Ok(done) => { Check.equalText("\"3858f62230ac3c915f300c664312c11f-2\"", done.etag.view())?; }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+/// A client for `endpoint` that never connects (TLS settings without trusted certificates are enough to make it).
+fn offlineClient(endpoint: StringView, pathStyle: bool) -> S3Client {
+    var config = AwsConfig.create(
+        "us-east-1",
+        Credentials.create("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")!,
+    )!;
+    config.setEndpoint(endpoint)!;
+    config.s3PathStyle = pathStyle;
+    let tls = if (endpoint.startsWith("https://")) Some(TlsConfig.client()!) else null;
+    return S3Client.withTls(config, tls)!;
+}
+
+fn objectUrl(client: borrow S3Client, bucket: StringView, key: StringView) -> String => client.objectUrl(bucket, key)!;
+
+@test
+fn s3Addressing() -> Result<void, TestFailure> {
+    let aws = offlineClient("https://s3.us-east-1.amazonaws.com", false);
+    Check.equalText("https://photos.s3.us-east-1.amazonaws.com/a%20b/c%2Bd.txt", objectUrl(aws, "photos", "a b/c+d.txt").view())?;
+    // A dotted bucket over HTTPS, and one that is not a DNS label, go in the path.
+    Check.equalText("https://s3.us-east-1.amazonaws.com/my.site/i.png", objectUrl(aws, "my.site", "i.png").view())?;
+    Check.equalText("https://s3.us-east-1.amazonaws.com/Upper_Case/k", objectUrl(aws, "Upper_Case", "k").view())?;
+    let path = offlineClient("https://s3.us-east-1.amazonaws.com", true);
+    Check.equalText("https://s3.us-east-1.amazonaws.com/photos/k", objectUrl(path, "photos", "k").view())?;
+    let minio = offlineClient("http://localhost:9000", false);
+    Check.equalText("http://localhost:9000/photos/k", objectUrl(minio, "photos", "k").view())?;
+    let ip = offlineClient("http://10.0.0.5:9000", false);
+    Check.equalText("http://10.0.0.5:9000/photos/k", objectUrl(ip, "photos", "k").view())?;
+    let r2 = offlineClient("https://0123abcd.r2.cloudflarestorage.com", false);
+    Check.equalText("https://photos.0123abcd.r2.cloudflarestorage.com/k", objectUrl(r2, "photos", "k").view())?;
+    return Ok();
+}
+
+/// 2013-05-24T00:00:00Z, the date of AWS's examples.
+const EXAMPLE_SECONDS: i64 = 1369353600;
+
+@test
+fn s3PresignedGetMatchesAwsExample() -> Result<void, TestFailure> {
+    // AWS's "Authenticating Requests: Using Query Parameters" example.
+    let s3 = offlineClient("https://s3.amazonaws.com", false);
+    let presigned = s3.presignAt(Method.Get, "examplebucket", "test.txt", 86400, S3PresignOptions.none(), EXAMPLE_SECONDS)!;
+    Check.equalText("GET", presigned.method.view())?;
+    Check.equalText(
+        "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404",
+        presigned.url.view(),
+    )?;
+    Check.equalU64(0, presigned.headers.length as u64)?;
+    return Ok();
+}
+
+@test
+fn s3PresignedGetWithResponseHeaders() -> Result<void, TestFailure> {
+    let s3 = offlineClient("https://s3.amazonaws.com", false);
+    var options = S3PresignOptions.none();
+    options.responseContentDisposition = Some(String.from("attachment; filename=\"report.pdf\"")!);
+    options.responseContentType = Some(String.from("application/pdf")!);
+    let presigned = s3.presignAt(Method.Get, "examplebucket", "r.pdf", 300, options, EXAMPLE_SECONDS)!;
+    let url = presigned.url.view();
+    Check.isTrue(url.contains("response-content-disposition=attachment%3B%20filename%3D%22report.pdf%22"), "url.contains('response-content-disposition=attachment%3B%...")?;
+    Check.isTrue(url.contains("response-content-type=application%2Fpdf"), "url.contains('response-content-type=application%2Fpdf')")?;
+    Check.isTrue(url.contains("X-Amz-Expires=300"), "url.contains('X-Amz-Expires=300')")?;
+    // The signature covers the response parameters: it differs from the same URL without them.
+    let plain = s3.presignAt(Method.Get, "examplebucket", "r.pdf", 300, S3PresignOptions.none(), EXAMPLE_SECONDS)!;
+    let signatureAt = url.indexOf("X-Amz-Signature=") ?? { return Check.fail("no signature"); };
+    let plainAt = plain.url.view().indexOf("X-Amz-Signature=") ?? { return Check.fail("no signature"); };
+    Check.isTrue(url[signatureAt..url.length] != plain.url.view()[plainAt..plain.url.length], "url[signatureAt..url.length] != plain.url.view()[plainAt....")?;
+    return Ok();
+}
+
+@test
+fn s3PresignedPutSignsTheContentType() -> Result<void, TestFailure> {
+    let s3 = offlineClient("https://s3.amazonaws.com", false);
+    var options = S3PresignOptions.none();
+    options.contentType = Some(String.from("image/png")!);
+    let presigned = s3.presignAt(Method.Put, "examplebucket", "up/i.png", 600, options, EXAMPLE_SECONDS)!;
+    Check.equalText("PUT", presigned.method.view())?;
+    Check.isTrue(presigned.url.view().startsWith("https://examplebucket.s3.amazonaws.com/up/i.png?"), "presigned.url.view().startsWith('https://examplebucket.s3...")?;
+    Check.isTrue(presigned.url.view().contains("X-Amz-SignedHeaders=content-type%3Bhost"), "presigned.url.view().contains('X-Amz-SignedHeaders=conten...")?;
+    Check.equalU64(1, presigned.headers.length as u64)?;
+    Check.equalText("Content-Type", presigned.headers[0].name.view())?;
+    Check.equalText("image/png", presigned.headers[0].value.view())?;
+    return Ok();
+}
+
+@test
+fn s3PresignRefusesMoreThanSevenDays() -> Result<void, TestFailure> {
+    let s3 = offlineClient("https://s3.amazonaws.com", false);
+    match (s3.presignAt(Method.Get, "examplebucket", "k", 604801, S3PresignOptions.none(), EXAMPLE_SECONDS)) {
+        Ok(_) => { return Check.fail("a URL for more than 7 days was signed"); }
+        Err(AwsError.Invalid(_)) => {}
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}

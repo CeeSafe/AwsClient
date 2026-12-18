@@ -1,0 +1,879 @@
+// Amazon S3 and S3-compatible services (MinIO, Cloudflare R2, …) over REST XML: the operations Laravel's `s3`
+// storage disk uses, presigned URLs, and path-style or virtual-hosted addressing.
+import httpclient.Method;
+import ceetls_web.TlsConfig;
+import encoding.Base64;
+
+/// The longest a presigned URL lasts: 7 days.
+public const S3_MAX_PRESIGN_SECONDS: u32 = 604800;
+
+/// The most keys one `DeleteObjects` takes.
+public const S3_MAX_DELETE: usize = 1000;
+
+/// Header fields for an object being written (`PutObject`, `CreateMultipartUpload`, `CopyObject` with replaced
+/// metadata).
+public struct S3PutOptions {
+    /// The fields, in order.
+    public headers: Vector<Pair>;
+
+    /// No fields: S3 stores the object as `binary/octet-stream` with no metadata.
+    public fn none() -> S3PutOptions => S3PutOptions { headers: Vector<Pair>.create() };
+
+    /// Adds any field: `x-amz-server-side-encryption: AES256`, `If-None-Match: *`, …
+    public fn header(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> =>
+        this.headers.push(Pair.of(name, value)?);
+
+    /// `Content-Type`.
+    public fn contentType(borrow mut this, value: StringView) -> Result<void, AllocError> =>
+        this.header("Content-Type", value);
+
+    /// `Cache-Control`.
+    public fn cacheControl(borrow mut this, value: StringView) -> Result<void, AllocError> =>
+        this.header("Cache-Control", value);
+
+    /// `Content-Disposition`.
+    public fn contentDisposition(borrow mut this, value: StringView) -> Result<void, AllocError> =>
+        this.header("Content-Disposition", value);
+
+    /// `Content-Encoding`.
+    public fn contentEncoding(borrow mut this, value: StringView) -> Result<void, AllocError> =>
+        this.header("Content-Encoding", value);
+
+    /// A canned ACL, `x-amz-acl`: `private`, `public-read`, …
+    public fn acl(borrow mut this, value: StringView) -> Result<void, AllocError> => this.header("x-amz-acl", value);
+
+    /// `x-amz-storage-class`: `STANDARD`, `STANDARD_IA`, `REDUCED_REDUNDANCY`, …
+    public fn storageClass(borrow mut this, value: StringView) -> Result<void, AllocError> =>
+        this.header("x-amz-storage-class", value);
+
+    /// User metadata, `x-amz-meta-<name>`.
+    public fn metadata(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> {
+        var field = String.create();
+        field.append("x-amz-meta-")?;
+        field.append(name)?;
+        return this.header(field.view(), value);
+    }
+}
+
+/// What a read of an object asks for (`GetObject`).
+public struct S3GetOptions {
+    public headers: Vector<Pair>;
+    public query: Vector<Pair>;
+
+    /// The whole object, whatever its version.
+    public fn none() -> S3GetOptions => S3GetOptions { headers: Vector<Pair>.create(), query: Vector<Pair>.create() };
+
+    /// Bytes `first` to `last` inclusive (`Range: bytes=first-last`); with `last` null, from `first` to the end.
+    public fn range(borrow mut this, first: u64, last: u64?) -> Result<void, AllocError> {
+        var value = String.create();
+        value.append("bytes=")?;
+        value.appendNumber(first)?;
+        value.append("-")?;
+        match (last) {
+            Some(l) => { value.appendNumber(l)?; }
+            null => {}
+        }
+        return this.headers.push(Pair { name: String.from("Range")?, value: value });
+    }
+
+    /// The last `count` bytes (`Range: bytes=-count`).
+    public fn suffix(borrow mut this, count: u64) -> Result<void, AllocError> {
+        var value = String.create();
+        value.append("bytes=-")?;
+        value.appendNumber(count)?;
+        return this.headers.push(Pair { name: String.from("Range")?, value: value });
+    }
+
+    /// Only if the object's ETag is `etag` (`If-Match`); otherwise S3 answers 412 `PreconditionFailed`.
+    public fn ifMatch(borrow mut this, etag: StringView) -> Result<void, AllocError> =>
+        this.headers.push(Pair.of("If-Match", etag)?);
+
+    /// Only if the object's ETag is not `etag` (`If-None-Match`); otherwise S3 answers 304, `NotModified`.
+    public fn ifNoneMatch(borrow mut this, etag: StringView) -> Result<void, AllocError> =>
+        this.headers.push(Pair.of("If-None-Match", etag)?);
+
+    /// The version `id` of the object.
+    public fn versionId(borrow mut this, id: StringView) -> Result<void, AllocError> =>
+        this.query.push(Pair.of("versionId", id)?);
+}
+
+/// What a presigned URL carries besides the object: for a `GET`, the `Content-Type` and `Content-Disposition` S3 is
+/// to answer with; for a `PUT`, the `Content-Type` the upload must send.
+public struct S3PresignOptions {
+    public responseContentType: String?;
+    public responseContentDisposition: String?;
+    public contentType: String?;
+
+    public fn none() -> S3PresignOptions =>
+        S3PresignOptions { responseContentType: null, responseContentDisposition: null, contentType: null };
+}
+
+/// A presigned request: what to send, without credentials, until it expires.
+public struct S3PresignedRequest {
+    /// `GET` or `PUT`.
+    public method: String;
+    public url: String;
+    /// Fields the request must send as they were signed (`Content-Type` for an upload that set one); `Host` aside.
+    public headers: Vector<Pair>;
+}
+
+/// An object's metadata, from `HeadObject` or `GetObject`.
+public struct S3ObjectMetadata {
+    /// The length of the body that came (for a range, the range's).
+    public contentLength: u64;
+    public contentType: String;
+    /// The ETag, with its quotes, as S3 sends it.
+    public etag: String;
+    /// Seconds since 1970, or null when S3 did not say.
+    public lastModified: i64?;
+    public versionId: String;
+    public cacheControl: String;
+    public contentDisposition: String;
+    public contentEncoding: String;
+    public storageClass: String;
+    /// User metadata, without the `x-amz-meta-` prefix, names in lowercase.
+    public metadata: Vector<Pair>;
+}
+
+/// An object read with `GetObject`.
+public struct S3Object {
+    /// 200, or 206 for a range.
+    public status: u16;
+    public metadata: S3ObjectMetadata;
+    /// `bytes 0-9/443` for a range, else empty.
+    public contentRange: String;
+    public body: Vector<u8>;
+}
+
+/// What S3 answered to a write.
+public struct S3PutResult {
+    public etag: String;
+    /// The new version's ID in a versioned bucket, else empty.
+    public versionId: String;
+}
+
+/// What S3 answered to `CopyObject`.
+public struct S3CopyResult {
+    public etag: String;
+    public lastModified: i64?;
+}
+
+/// A key `DeleteObjects` could not delete.
+public struct S3DeleteError {
+    public key: String;
+    public code: String;
+    public message: String;
+}
+
+/// What S3 answered to `DeleteObjects`: the keys it deleted (none in quiet mode) and those it could not.
+public struct S3DeleteResult {
+    public deleted: Vector<String>;
+    public errors: Vector<S3DeleteError>;
+}
+
+/// What `ListObjectsV2` asks for.
+public struct S3ListOptions {
+    /// Only keys that start with this.
+    public prefix: String;
+    /// Keys are grouped up to the first delimiter after the prefix into `commonPrefixes`: `/` lists one "directory".
+    public delimiter: String;
+    /// Keys at most per page, 1 to 1000; null for S3's 1000.
+    public maxKeys: u32?;
+    /// Where the page starts: the last page's `nextContinuationToken`.
+    public continuationToken: String?;
+    /// Keys after this one only.
+    public startAfter: String?;
+
+    /// Every key, 1000 a page.
+    public fn create() -> S3ListOptions => S3ListOptions {
+        prefix: String.create(),
+        delimiter: String.create(),
+        maxKeys: null,
+        continuationToken: null,
+        startAfter: null,
+    };
+
+    /// Keys under `prefix`, grouped at `delimiter` (empty: not grouped).
+    public fn under(prefix: StringView, delimiter: StringView) -> Result<S3ListOptions, AllocError> {
+        var options = S3ListOptions.create();
+        options.prefix.append(prefix)?;
+        options.delimiter.append(delimiter)?;
+        return Ok(options);
+    }
+}
+
+/// An object listed by `ListObjectsV2`.
+public struct S3ObjectSummary {
+    public key: String;
+    public size: u64;
+    public etag: String;
+    public lastModified: i64?;
+    public storageClass: String;
+}
+
+/// A page of `ListObjectsV2`.
+public struct S3ListPage {
+    public objects: Vector<S3ObjectSummary>;
+    /// The groups of keys up to the delimiter, each ending with it.
+    public commonPrefixes: Vector<String>;
+    /// Whether more pages follow.
+    public isTruncated: bool;
+    /// The next page's token, when `isTruncated`.
+    public nextContinuationToken: String?;
+    public keyCount: u32;
+}
+
+/// A part of a multipart upload, for `CompleteMultipartUpload`.
+public struct S3CompletedPart {
+    public partNumber: u32;
+    /// The part's ETag, as `uploadPart` gave it.
+    public etag: String;
+
+    public fn of(partNumber: u32, etag: StringView) -> Result<S3CompletedPart, AllocError> =>
+        Ok(S3CompletedPart { partNumber: partNumber, etag: String.from(etag)? });
+}
+
+/// An S3 client. It belongs to the thread that made it, as its HTTP client does.
+///
+/// ```
+/// let s3 = await S3Client.connect(config)?;
+/// var put = S3PutOptions.none();
+/// put.contentType("text/plain")?;
+/// await s3.putObject("reports", "2026/12/summary.txt", "hello".bytes(), put)?;
+/// var get = S3GetOptions.none();
+/// get.range(0, Some(3))?;
+/// let part = await s3.getObject("reports", "2026/12/summary.txt", get)?;  // "hell", status 206
+/// let url = s3.presignGetObject("reports", "2026/12/summary.txt", 3600, S3PresignOptions.none())?;
+/// ```
+public struct S3Client {
+    http: AwsHttp;
+    pathStyle: bool;
+    unsignedPayload: bool;
+    secure: bool;
+    /// The endpoint's authority.
+    host: String;
+    /// The endpoint's path, without a trailing `/` (usually empty).
+    basePath: String;
+
+    /// A client for `config`. An `https://` endpoint reads the system's trusted certificates, which blocks the
+    /// thread; from async code use `connect`, or `withTls`.
+    public fn create(config: borrow AwsConfig) -> Result<S3Client, AwsError> {
+        let tls = tlsFor(config, "s3", "s3", null)?;
+        return S3Client.withTls(config, tls);
+    }
+
+    /// A client for `config` that reaches an `https://` endpoint with `tls`.
+    public fn withTls(config: borrow AwsConfig, tls: TlsConfig?) -> Result<S3Client, AwsError> {
+        let http = AwsHttp.create(config, "s3", "s3", "s3", Protocol.RestXml, tls)?;
+        let parts = UrlText.split(http.endpoint.view()) ?? {
+            return Err(AwsError.config("the S3 endpoint is not a URL"));
+        };
+        let secure = parts.secure;
+        let host = String.from(parts.host)?;
+        let basePath = String.from(parts.path)?;
+        return Ok(
+            S3Client {
+                http: http,
+                pathStyle: config.s3PathStyle,
+                unsignedPayload: config.s3UnsignedPayload,
+                secure: secure,
+                host: host,
+                basePath: basePath,
+            },
+        );
+    }
+
+    /// A client for `config`, reading the system's trusted certificates off the task's thread when the endpoint is
+    /// `https://`.
+    public async fn connect(config: borrow AwsConfig) -> Result<S3Client, AwsError> {
+        if (!needsTls(config, "s3", "s3")?) {
+            return S3Client.withTls(config, null);
+        }
+        let tls = await Async.blocking(() => systemTls())?;
+        return S3Client.withTls(config, Some(tls));
+    }
+
+    /// The endpoint requests go to (before the bucket is added).
+    public fn endpoint(borrow this) -> StringView => this.http.endpoint.view();
+
+    /// Whether `bucket` goes in the host name: not with path-style addressing, nor for a bucket that cannot be a
+    /// DNS label (or, over HTTPS, holds a dot, which the certificate would not cover), nor for an endpoint that is
+    /// an IP address or `localhost`.
+    public fn isVirtualHosted(borrow this, bucket: StringView) -> bool {
+        if (this.pathStyle || !isDnsBucket(bucket) || (this.secure && bucket.contains("."))) {
+            return false;
+        }
+        let name = UrlText.hostOnly(this.host.view());
+        return !isIpAddress(name) && name != "localhost";
+    }
+
+    /// The object's URL, unsigned: `https://bucket.s3.region.amazonaws.com/key` or, path-style,
+    /// `https://s3.region.amazonaws.com/bucket/key`. A public object (or a CDN in front of the bucket) serves it.
+    public fn objectUrl(borrow this, bucket: StringView, key: StringView) -> Result<String, AwsError> {
+        let request = this.request(Method.Get, bucket, key)?;
+        return Ok(request.url()?);
+    }
+
+    /// A request for `key` in `bucket` (an empty key: the bucket itself).
+    fn request(borrow this, method: Method, bucket: StringView, key: StringView) -> Result<AwsRequest, AwsError> {
+        if (bucket.length == 0 || bucket.contains("/")) {
+            return Err(AwsError.invalid("an S3 bucket's name is empty or holds '/'"));
+        }
+        var host = String.create();
+        var path = String.create();
+        path.append(this.basePath.view())?;
+        if (this.isVirtualHosted(bucket)) {
+            host.append(bucket)?;
+            host.append(".")?;
+            host.append(this.host.view())?;
+        } else {
+            host.append(this.host.view())?;
+            path.append("/")?;
+            uriEncode(mut path, bucket.bytes(), false)?;
+        }
+        path.append("/")?;
+        uriEncode(mut path, key.bytes(), true)?;
+        return Ok(
+            AwsRequest {
+                method: method,
+                secure: this.secure,
+                host: host,
+                path: path,
+                query: Vector<Pair>.create(),
+                headers: Vector<Pair>.create(),
+                body: Vector<u8>.create(),
+            },
+        );
+    }
+
+    async fn send(borrow this, request: borrow AwsRequest, errorIn200: bool) -> Result<AwsResponse, AwsError> =>
+        await this.http.send(request, errorIn200);
+
+    /// Marks a request with a body to be signed `UNSIGNED-PAYLOAD` when the configuration asks for it and the
+    /// endpoint is HTTPS (where TLS protects the body); the body's hash is signed otherwise.
+    fn markPayload(borrow this, request: borrow mut AwsRequest) -> Result<void, AllocError> {
+        if (this.unsignedPayload && this.secure) {
+            request.header("x-amz-content-sha256", UNSIGNED_PAYLOAD)?;
+        }
+        return Ok();
+    }
+
+    /// Stores `body` as `key` in `bucket` (`PutObject`).
+    public async fn putObject(
+        borrow this,
+        bucket: StringView,
+        key: StringView,
+        body: Slice<u8>,
+        options: borrow S3PutOptions,
+    ) -> Result<S3PutResult, AwsError> {
+        if (key.length == 0) {
+            return Err(AwsError.invalid("an S3 object's key is empty"));
+        }
+        var request = this.request(Method.Put, bucket, key)?;
+        for (h in options.headers.view()) {
+            request.headers.push(h.clone()?)?;
+        }
+        request.body.extend(body)?;
+        this.markPayload(mut request)?;
+        let response = await this.send(request, false)?;
+        return Ok(
+            S3PutResult {
+                etag: String.from(response.header("ETag") ?? "")?,
+                versionId: String.from(response.header("x-amz-version-id") ?? "")?,
+            },
+        );
+    }
+
+    /// Reads `key` from `bucket` (`GetObject`), whole or the range `options` asks for. The body is read into memory
+    /// (up to 1 GiB, httpclient's limit for a buffered body); read a large object in ranges.
+    public async fn getObject(
+        borrow this,
+        bucket: StringView,
+        key: StringView,
+        options: borrow S3GetOptions,
+    ) -> Result<S3Object, AwsError> {
+        var request = this.request(Method.Get, bucket, key)?;
+        for (h in options.headers.view()) {
+            request.headers.push(h.clone()?)?;
+        }
+        for (q in options.query.view()) {
+            request.query.push(q.clone()?)?;
+        }
+        var response = await this.send(request, false)?;
+        let metadata = metadataOf(response)?;
+        return Ok(
+            S3Object {
+                status: response.status,
+                metadata: metadata,
+                contentRange: String.from(response.header("Content-Range") ?? "")?,
+                body: replace(mut response.body, Vector<u8>.create()),
+            },
+        );
+    }
+
+    /// The metadata of `key` in `bucket` (`HeadObject`). A missing object is an `AwsError` with status 404 and code
+    /// `NotFound` (a `HEAD` answer has no body to say more).
+    public async fn headObject(borrow this, bucket: StringView, key: StringView) -> Result<S3ObjectMetadata, AwsError> {
+        let request = this.request(Method.Head, bucket, key)?;
+        let response = await this.send(request, false)?;
+        return Ok(metadataOf(response)?);
+    }
+
+    /// Whether `key` exists in `bucket`: `HeadObject`, with a 404 as `false`.
+    public async fn objectExists(borrow this, bucket: StringView, key: StringView) -> Result<bool, AwsError> {
+        return match (await this.headObject(bucket, key)) {
+            Ok(_) => Ok(true),
+            Err(e) => if (e.status() == 404) Ok(false) else Err(e),
+        };
+    }
+
+    /// Deletes `key` from `bucket` (`DeleteObject`). S3 answers the same whether the key existed or not.
+    public async fn deleteObject(borrow this, bucket: StringView, key: StringView) -> Result<void, AwsError> {
+        if (key.length == 0) {
+            return Err(AwsError.invalid("an S3 object's key is empty"));
+        }
+        let request = this.request(Method.Delete, bucket, key)?;
+        let _ = await this.send(request, false)?;
+        return Ok();
+    }
+
+    /// Deletes up to 1000 `keys` from `bucket` in one request (`DeleteObjects`). In `quiet` mode S3 lists only the
+    /// keys it could not delete.
+    public async fn deleteObjects(
+        borrow this,
+        bucket: StringView,
+        keys: Slice<StringView>,
+        quiet: bool,
+    ) -> Result<S3DeleteResult, AwsError> {
+        if (keys.length == 0 || keys.length > S3_MAX_DELETE) {
+            return Err(AwsError.invalid("DeleteObjects takes 1 to 1000 keys"));
+        }
+        var request = this.request(Method.Post, bucket, "")?;
+        request.param("delete", "")?;
+        var body = String.create();
+        body.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+        body.append("<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")?;
+        for (k in keys) {
+            body.append("<Object>")?;
+            Xml.appendElement(mut body, "Key", k)?;
+            body.append("</Object>")?;
+        }
+        if (quiet) {
+            body.append("<Quiet>true</Quiet>")?;
+        }
+        body.append("</Delete>")?;
+        // S3 requires the body's MD5 (or another checksum) on DeleteObjects.
+        var md5 = Md5.create();
+        md5.update(body.bytes());
+        let digest = md5.finish();
+        var encoded = Vector<u8>.create();
+        Base64.encode(digest[..], mut encoded)?;
+        request.header("Content-MD5", StringView.fromUtf8(encoded.view()) ?? "")?;
+        request.header("Content-Type", "application/xml")?;
+        request.body.extend(body.bytes())?;
+        let response = await this.send(request, false)?;
+        let root = parseXml(response)?;
+        var result = S3DeleteResult { deleted: Vector<String>.create(), errors: Vector<S3DeleteError>.create() };
+        for (child in root.children.view()) {
+            if (child.name.view() == "Deleted") {
+                result.deleted.push(String.from(child.textOf("Key"))?)?;
+            } else if (child.name.view() == "Error") {
+                result.errors.push(
+                    S3DeleteError {
+                        key: String.from(child.textOf("Key"))?,
+                        code: String.from(child.textOf("Code"))?,
+                        message: String.from(child.textOf("Message"))?,
+                    },
+                )?;
+            }
+        }
+        return Ok(result);
+    }
+
+    /// Copies `sourceKey` of `sourceBucket` to `key` of `bucket` (`CopyObject`), with its metadata. Objects over
+    /// 5 GiB need a multipart copy, which this client does not make.
+    public async fn copyObject(
+        borrow this,
+        sourceBucket: StringView,
+        sourceKey: StringView,
+        bucket: StringView,
+        key: StringView,
+    ) -> Result<S3CopyResult, AwsError> =>
+        await this.copyObjectWith(sourceBucket, sourceKey, bucket, key, S3PutOptions.none(), false);
+
+    /// Copies as `copyObject`, sending `options`' fields; with `replaceMetadata`, the copy takes its content type
+    /// and metadata from `options` (`x-amz-metadata-directive: REPLACE`) instead of the source.
+    public async fn copyObjectWith(
+        borrow this,
+        sourceBucket: StringView,
+        sourceKey: StringView,
+        bucket: StringView,
+        key: StringView,
+        options: borrow S3PutOptions,
+        replaceMetadata: bool,
+    ) -> Result<S3CopyResult, AwsError> {
+        var request = this.request(Method.Put, bucket, key)?;
+        var source = String.create();
+        source.append("/")?;
+        uriEncode(mut source, sourceBucket.bytes(), false)?;
+        source.append("/")?;
+        uriEncode(mut source, sourceKey.bytes(), true)?;
+        request.header("x-amz-copy-source", source.view())?;
+        if (replaceMetadata) {
+            request.header("x-amz-metadata-directive", "REPLACE")?;
+        }
+        for (h in options.headers.view()) {
+            request.headers.push(h.clone()?)?;
+        }
+        let response = await this.send(request, true)?;
+        let root = parseXml(response)?;
+        return Ok(
+            S3CopyResult {
+                etag: String.from(root.textOf("ETag"))?,
+                lastModified: parseIsoDate(root.textOf("LastModified")),
+            },
+        );
+    }
+
+    /// A page of the keys of `bucket` (`ListObjectsV2`). Keys come URL-encoded from S3 (`encoding-type=url`), so
+    /// any key can be listed, and are decoded here.
+    public async fn listObjectsV2(
+        borrow this,
+        bucket: StringView,
+        options: borrow S3ListOptions,
+    ) -> Result<S3ListPage, AwsError> {
+        var request = this.request(Method.Get, bucket, "")?;
+        request.param("list-type", "2")?;
+        request.param("encoding-type", "url")?;
+        if (options.prefix.length > 0) {
+            request.param("prefix", options.prefix.view())?;
+        }
+        if (options.delimiter.length > 0) {
+            request.param("delimiter", options.delimiter.view())?;
+        }
+        match (options.maxKeys) {
+            Some(m) => {
+                var text = String.create();
+                text.appendNumber(m)?;
+                request.param("max-keys", text.view())?;
+            }
+            null => {}
+        }
+        match (borrow options.continuationToken) {
+            Some(t) => { request.param("continuation-token", t.view())?; }
+            null => {}
+        }
+        match (borrow options.startAfter) {
+            Some(s) => { request.param("start-after", s.view())?; }
+            null => {}
+        }
+        let response = await this.send(request, false)?;
+        let root = parseXml(response)?;
+        let encoded = root.textOf("EncodingType") == "url";
+        var page = S3ListPage {
+            objects: Vector<S3ObjectSummary>.create(),
+            commonPrefixes: Vector<String>.create(),
+            isTruncated: root.textOf("IsTruncated").trim() == "true",
+            nextContinuationToken: null,
+            keyCount: root.textOf("KeyCount").trim().parseInt<u32>() ?? 0,
+        };
+        match (root.childText("NextContinuationToken")) {
+            Some(t) => { page.nextContinuationToken = Some(String.from(t)?); }
+            null => {}
+        }
+        for (child in root.children.view()) {
+            if (child.name.view() == "Contents") {
+                page.objects.push(
+                    S3ObjectSummary {
+                        key: decodedKey(child.textOf("Key"), encoded)?,
+                        size: child.textOf("Size").trim().parseInt<u64>() ?? 0,
+                        etag: String.from(child.textOf("ETag"))?,
+                        lastModified: parseIsoDate(child.textOf("LastModified")),
+                        storageClass: String.from(child.textOf("StorageClass"))?,
+                    },
+                )?;
+            } else if (child.name.view() == "CommonPrefixes") {
+                page.commonPrefixes.push(decodedKey(child.textOf("Prefix"), encoded)?)?;
+            }
+        }
+        return Ok(page);
+    }
+
+    /// Every key of `bucket` that `options` selects, page after page (`ListObjectsV2` until S3 says the list is
+    /// done). `options.continuationToken` is where it starts.
+    public async fn listAllObjects(
+        borrow this,
+        bucket: StringView,
+        options: borrow S3ListOptions,
+    ) -> Result<S3ListPage, AwsError> {
+        var all = S3ListPage {
+            objects: Vector<S3ObjectSummary>.create(),
+            commonPrefixes: Vector<String>.create(),
+            isTruncated: false,
+            nextContinuationToken: null,
+            keyCount: 0,
+        };
+        var next = S3ListOptions {
+            prefix: options.prefix.clone()?,
+            delimiter: options.delimiter.clone()?,
+            maxKeys: options.maxKeys,
+            continuationToken: null,
+            startAfter: null,
+        };
+        match (borrow options.continuationToken) {
+            Some(t) => { next.continuationToken = Some(t.clone()?); }
+            null => {}
+        }
+        match (borrow options.startAfter) {
+            Some(s) => { next.startAfter = Some(s.clone()?); }
+            null => {}
+        }
+        loop {
+            var page = await this.listObjectsV2(bucket, next)?;
+            all.keyCount += page.keyCount;
+            for (o in page.objects.drain()) {
+                all.objects.push(o)?;
+            }
+            for (p in page.commonPrefixes.drain()) {
+                all.commonPrefixes.push(p)?;
+            }
+            if (!page.isTruncated) {
+                return Ok(all);
+            }
+            let token = replace(mut page.nextContinuationToken, null) ??
+                { return Err(AwsError.response("S3 said the list goes on but gave no continuation token")); };
+            next.continuationToken = Some(token);
+        }
+    }
+
+    /// Starts a multipart upload of `key` in `bucket` (`CreateMultipartUpload`): its upload ID.
+    public async fn createMultipartUpload(
+        borrow this,
+        bucket: StringView,
+        key: StringView,
+        options: borrow S3PutOptions,
+    ) -> Result<String, AwsError> {
+        var request = this.request(Method.Post, bucket, key)?;
+        request.param("uploads", "")?;
+        for (h in options.headers.view()) {
+            request.headers.push(h.clone()?)?;
+        }
+        let response = await this.send(request, false)?;
+        let root = parseXml(response)?;
+        let id = root.childText("UploadId") ?? { return Err(AwsError.response("S3 gave no upload ID")); };
+        return Ok(String.from(id)?);
+    }
+
+    /// Uploads part `partNumber` (1 to 10000) of the upload `uploadId` (`UploadPart`): the part's ETag. Every part
+    /// but the last is at least 5 MiB.
+    public async fn uploadPart(
+        borrow this,
+        bucket: StringView,
+        key: StringView,
+        uploadId: StringView,
+        partNumber: u32,
+        body: Slice<u8>,
+    ) -> Result<String, AwsError> {
+        if (partNumber == 0 || partNumber > 10000) {
+            return Err(AwsError.invalid("a part's number is 1 to 10000"));
+        }
+        var request = this.request(Method.Put, bucket, key)?;
+        var number = String.create();
+        number.appendNumber(partNumber)?;
+        request.param("partNumber", number.view())?;
+        request.param("uploadId", uploadId)?;
+        request.body.extend(body)?;
+        this.markPayload(mut request)?;
+        let response = await this.send(request, false)?;
+        let etag = response.header("ETag") ?? { return Err(AwsError.response("S3 gave no ETag for the part")); };
+        return Ok(String.from(etag)?);
+    }
+
+    /// Finishes the upload `uploadId` from `parts`, in order (`CompleteMultipartUpload`).
+    public async fn completeMultipartUpload(
+        borrow this,
+        bucket: StringView,
+        key: StringView,
+        uploadId: StringView,
+        parts: Slice<S3CompletedPart>,
+    ) -> Result<S3PutResult, AwsError> {
+        var request = this.request(Method.Post, bucket, key)?;
+        request.param("uploadId", uploadId)?;
+        var body = String.create();
+        body.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+        body.append("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")?;
+        for (p in parts) {
+            body.append("<Part>")?;
+            var number = String.create();
+            number.appendNumber(p.partNumber)?;
+            Xml.appendElement(mut body, "PartNumber", number.view())?;
+            Xml.appendElement(mut body, "ETag", p.etag.view())?;
+            body.append("</Part>")?;
+        }
+        body.append("</CompleteMultipartUpload>")?;
+        request.header("Content-Type", "application/xml")?;
+        request.body.extend(body.bytes())?;
+        let response = await this.send(request, true)?;
+        let root = parseXml(response)?;
+        return Ok(
+            S3PutResult {
+                etag: String.from(root.textOf("ETag"))?,
+                versionId: String.from(response.header("x-amz-version-id") ?? "")?,
+            },
+        );
+    }
+
+    /// Abandons the upload `uploadId` and its parts (`AbortMultipartUpload`).
+    public async fn abortMultipartUpload(
+        borrow this,
+        bucket: StringView,
+        key: StringView,
+        uploadId: StringView,
+    ) -> Result<void, AwsError> {
+        var request = this.request(Method.Delete, bucket, key)?;
+        request.param("uploadId", uploadId)?;
+        let _ = await this.send(request, false)?;
+        return Ok();
+    }
+
+    /// A URL that reads `key` of `bucket` for `expiresSeconds` (1 to 604800) from now, without credentials.
+    public fn presignGetObject(
+        borrow this,
+        bucket: StringView,
+        key: StringView,
+        expiresSeconds: u32,
+        options: borrow S3PresignOptions,
+    ) -> Result<S3PresignedRequest, AwsError> =>
+        this.presignAt(Method.Get, bucket, key, expiresSeconds, options, Clock.now().seconds);
+
+    /// A URL that uploads `key` to `bucket` with `PUT` for `expiresSeconds` from now. With `options.contentType`, the
+    /// upload must send that `Content-Type`, which is signed.
+    public fn presignPutObject(
+        borrow this,
+        bucket: StringView,
+        key: StringView,
+        expiresSeconds: u32,
+        options: borrow S3PresignOptions,
+    ) -> Result<S3PresignedRequest, AwsError> =>
+        this.presignAt(Method.Put, bucket, key, expiresSeconds, options, Clock.now().seconds);
+
+    /// A presigned `method` request for `key` of `bucket`, signed at `seconds` since 1970.
+    public fn presignAt(
+        borrow this,
+        method: Method,
+        bucket: StringView,
+        key: StringView,
+        expiresSeconds: u32,
+        options: borrow S3PresignOptions,
+        seconds: i64,
+    ) -> Result<S3PresignedRequest, AwsError> {
+        if (expiresSeconds == 0 || expiresSeconds > S3_MAX_PRESIGN_SECONDS) {
+            return Err(AwsError.invalid("a presigned URL lasts 1 second to 7 days"));
+        }
+        var request = this.request(method, bucket, key)?;
+        match (borrow options.responseContentType) {
+            Some(t) => { request.param("response-content-type", t.view())?; }
+            null => {}
+        }
+        match (borrow options.responseContentDisposition) {
+            Some(d) => { request.param("response-content-disposition", d.view())?; }
+            null => {}
+        }
+        match (borrow options.contentType) {
+            Some(t) => { request.header("Content-Type", t.view())?; }
+            null => {}
+        }
+        let signature = SigV4.presign(request, this.http.credentials, this.http.signing, seconds, expiresSeconds)?;
+        for (p in signature.added.view()) {
+            request.query.push(p.clone()?)?;
+        }
+        return Ok(
+            S3PresignedRequest {
+                method: String.from(request.methodName())?,
+                url: request.url()?,
+                headers: Pairs.cloneAll(request.headers.view())?,
+            },
+        );
+    }
+}
+
+fn parseXml(response: borrow AwsResponse) -> Result<XmlElement, AwsError> {
+    return match (Xml.parse(response.body.view())) {
+        Ok(root) => Ok(root),
+        Err(XmlError.OutOfMemory(e)) => Err(AwsError.OutOfMemory(e)),
+        Err(_) => Err(AwsError.response("S3's answer isn't XML")),
+    };
+}
+
+fn decodedKey(text: StringView, encoded: bool) -> Result<String, AwsError> {
+    if (!encoded) {
+        return Ok(String.from(text)?);
+    }
+    return match (uriDecoded(text, true)?) {
+        Some(k) => Ok(k),
+        None => Err(AwsError.response("S3 listed a key with a malformed escape")),
+    };
+}
+
+fn metadataOf(response: borrow AwsResponse) -> Result<S3ObjectMetadata, AllocError> {
+    var metadata = S3ObjectMetadata {
+        contentLength: (response.header("Content-Length") ?? "0").trim().parseInt<u64>() ?? 0,
+        contentType: String.from(response.header("Content-Type") ?? "")?,
+        etag: String.from(response.header("ETag") ?? "")?,
+        lastModified: match (response.header("Last-Modified")) {
+            Some(t) => parseHttpDate(t),
+            null => null,
+        },
+        versionId: String.from(response.header("x-amz-version-id") ?? "")?,
+        cacheControl: String.from(response.header("Cache-Control") ?? "")?,
+        contentDisposition: String.from(response.header("Content-Disposition") ?? "")?,
+        contentEncoding: String.from(response.header("Content-Encoding") ?? "")?,
+        storageClass: String.from(response.header("x-amz-storage-class") ?? "")?,
+        metadata: Vector<Pair>.create(),
+    };
+    for (h in response.headers.view()) {
+        let name = h.name.view();
+        if (name.length > 11 && name[0..11].equalsIgnoreAsciiCase("x-amz-meta-")) {
+            metadata.metadata.push(Pair { name: lowercase(name[11..name.length])?, value: h.value.clone()? })?;
+        }
+    }
+    return Ok(metadata);
+}
+
+/// Whether `bucket` can be a DNS label as S3's virtual hosts need: 3 to 63 lowercase letters, digits, `-` and `.`,
+/// starting and ending with a letter or digit, no `..`, and not an IP address.
+fn isDnsBucket(bucket: StringView) -> bool {
+    let b = bucket.bytes();
+    if (b.length < 3 || b.length > 63) {
+        return false;
+    }
+    for (i in 0..b.length) {
+        let c = b[i];
+        let alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (!alnum && c != '-' && c != '.') {
+            return false;
+        }
+        if ((i == 0 || i == b.length - 1) && !alnum) {
+            return false;
+        }
+        if (c == '.' && i > 0 && b[i - 1] == '.') {
+            return false;
+        }
+    }
+    return !isIpAddress(bucket);
+}
+
+/// Whether `host` is an IPv4 address in dotted form or a bracketed IPv6 address.
+fn isIpAddress(host: StringView) -> bool {
+    if (host.startsWith("[")) {
+        return true;
+    }
+    var parts: u32 = 0;
+    for (part in host.split(".")) {
+        if (part.length == 0 || part.length > 3 || part.parseInt<u32>().isNull()) {
+            return false;
+        }
+        parts += 1;
+    }
+    return parts == 4;
+}
