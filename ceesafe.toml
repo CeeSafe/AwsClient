@@ -1,0 +1,21 @@
+[package]
+name = "aws"
+version = "0.1.0"
+kind = "library"
+sources = ["src"]
+tests = ["tests"]
+ceesafec = ">=0.95.102"
+
+[dependencies]
+# HTTP/1.1 and HTTP/2 over TLS with ceetls: every request to AWS.
+httpclient = { git = "https://github.com/CeeSafe/httpclient.git", rev = "a2d76ff5c9b73653c29037461f250361d8089350" }
+# The TLS settings that client takes, at the ceetls revision it uses, so that a build has one ceetls (N0326).
+ceetls_web = { git = "https://github.com/CeeSafe/ceetls.git", rev = "972652bc7c8bb7562f1bcc7f044b8a350507b120", dir = "web" }
+# SQS's and SES's JSON bodies.
+json = { git = "https://github.com/CeeSafe/CeeSafeLibs.git", rev = "01b4db649d4ba2c195dd416c52a5d2ccad9b3517", dir = "json" }
+# Base64 (SES raw messages, Content-MD5) and hexadecimal (SigV4).
+encoding = { git = "https://github.com/CeeSafe/CeeSafeLibs.git", rev = "01b4db649d4ba2c195dd416c52a5d2ccad9b3517", dir = "encoding" }
+
+[patch]
+# httpclient takes encoding at ca0a13f; the build takes it at json's commit, as the laravel package does.
+encoding = { git = "https://github.com/CeeSafe/CeeSafeLibs.git", rev = "01b4db649d4ba2c195dd416c52a5d2ccad9b3517", dir = "encoding" }

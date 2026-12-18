@@ -1,0 +1,217 @@
+// What can go wrong in a call to AWS: AWS's own error answers, transport failures, configuration and credentials.
+import httpclient.HttpError;
+import httpclient.HttpErrors;
+
+/// An error answer from AWS: the HTTP status, the error code (`NoSuchKey`, `QueueDoesNotExist`, `MessageRejected`,
+/// `ThrottlingException`, …), AWS's message and the request's ID.
+public struct ServiceError {
+    /// The answer's HTTP status.
+    public status: u16;
+    /// The error code, without a namespace: `QueueDoesNotExist` for SQS's
+    /// `com.amazonaws.sqs#QueueDoesNotExist`. For an S3 `HEAD` answer, which has no body, a code made from the status:
+    /// `NotFound` for 404, `Forbidden` for 403, `BadRequest` for 400, `PreconditionFailed` for 412, `NotModified` for
+    /// 304, else `Http<status>`.
+    public code: String;
+    /// AWS's message, or empty.
+    public message: String;
+    /// The request's ID (`x-amzn-RequestId`, `x-amz-request-id`, or the body's `RequestId`), or empty.
+    public requestId: String;
+    /// SQS's code in the older query protocol, from `x-amzn-query-error` (`AWS.SimpleQueueService.NonExistentQueue`),
+    /// as the AWS SDKs report it; empty for other services.
+    public queryCode: String;
+}
+
+/// Why a call to AWS failed.
+public enum AwsError {
+    /// AWS answered with an error.
+    Service(ServiceError),
+    /// The request could not be sent or its answer read (connecting, TLS, a timeout, a malformed answer).
+    @from Http(HttpError),
+    /// The configuration cannot be used: a missing region, a bad endpoint URL, a bucket that cannot be a host name.
+    Config(String),
+    /// No credentials were found, or they could not be read.
+    Credentials(String),
+    /// AWS's answer was not what the operation expects: not JSON or XML, or a required field is missing.
+    Response(String),
+    /// A request's parameters are out of AWS's bounds (a batch of more than 10 messages, an expiry over 7 days).
+    Invalid(String),
+    @from OutOfMemory(AllocError),
+}
+
+impl AwsError {
+    /// A `Config` error with `text`.
+    public fn config(text: StringView) -> AwsError => match (String.from(text)) {
+        Ok(s) => AwsError.Config(s),
+        Err(e) => AwsError.OutOfMemory(e),
+    };
+
+    /// A `Credentials` error with `text`.
+    public fn credentials(text: StringView) -> AwsError => match (String.from(text)) {
+        Ok(s) => AwsError.Credentials(s),
+        Err(e) => AwsError.OutOfMemory(e),
+    };
+
+    /// A `Response` error with `text`.
+    public fn response(text: StringView) -> AwsError => match (String.from(text)) {
+        Ok(s) => AwsError.Response(s),
+        Err(e) => AwsError.OutOfMemory(e),
+    };
+
+    /// An `Invalid` error with `text`.
+    public fn invalid(text: StringView) -> AwsError => match (String.from(text)) {
+        Ok(s) => AwsError.Invalid(s),
+        Err(e) => AwsError.OutOfMemory(e),
+    };
+
+    /// AWS's error answer, or null for an error that is not AWS's.
+    public fn service(borrow this) -> borrow(this) ServiceError? => match (this) {
+        AwsError.Service(s) => Some(s),
+        _ => null,
+    };
+
+    /// The HTTP status of AWS's error answer, or 0 for an error that is not AWS's.
+    public fn status(borrow this) -> u16 => match (this) {
+        AwsError.Service(s) => s.status,
+        _ => 0,
+    };
+
+    /// AWS's error code, or `""` for an error that is not AWS's.
+    public fn code(borrow this) -> StringView => match (this) {
+        AwsError.Service(s) => s.code.view(),
+        _ => "",
+    };
+
+    /// AWS's message, the error's own text for `Config`, `Credentials`, `Response` and `Invalid`, else a short
+    /// description.
+    public fn message(borrow this) -> StringView => match (this) {
+        AwsError.Service(s) => s.message.view(),
+        AwsError.Http(e) => HttpErrors.describe(e),
+        AwsError.Config(t) => t.view(),
+        AwsError.Credentials(t) => t.view(),
+        AwsError.Response(t) => t.view(),
+        AwsError.Invalid(t) => t.view(),
+        AwsError.OutOfMemory(_) => "out of memory",
+    };
+
+    /// The ID of the request AWS refused, or `""`.
+    public fn requestId(borrow this) -> StringView => match (this) {
+        AwsError.Service(s) => s.requestId.view(),
+        _ => "",
+    };
+
+    /// Whether AWS's error code is `code`, or SQS's query-protocol code is (`AWS.SimpleQueueService.NonExistentQueue`).
+    public fn hasCode(borrow this, code: StringView) -> bool => match (this) {
+        AwsError.Service(s) => s.code.view() == code || s.queryCode.view() == code,
+        _ => false,
+    };
+
+    /// Whether AWS said there is no such key, object, queue or bucket: a 404 answer, or one of the "does not exist"
+    /// codes.
+    public fn isNotFound(borrow this) -> bool => match (this) {
+        AwsError.Service(s) => s.status == 404 || isMissingCode(s.code.view()) || isMissingCode(s.queryCode.view()),
+        _ => false,
+    };
+
+    /// Whether AWS asked the caller to slow down: status 429, or a throttling code (`ThrottlingException`,
+    /// `SlowDown`, `RequestLimitExceeded`, …).
+    public fn isThrottling(borrow this) -> bool => match (this) {
+        AwsError.Service(s) => s.status == 429 || isThrottlingCode(s.code.view()),
+        _ => false,
+    };
+
+    /// Whether the same request may succeed if sent again: throttling, a transient code (`RequestTimeout`,
+    /// `InternalError`), status 500, 502, 503 or 504, or a network failure.
+    public fn isRetryable(borrow this) -> bool => match (this) {
+        AwsError.Service(s) => s.status == 429 || s.status == 500 || s.status == 502 || s.status == 503 ||
+            s.status == 504 || isThrottlingCode(s.code.view()) || isTransientCode(s.code.view()),
+        AwsError.Http(e) => isTransientHttp(e),
+        _ => false,
+    };
+
+    /// Appends a full description to `out`: `NoSuchKey (HTTP 404): The specified key does not exist. (request
+    /// 4442587FB7D0A2F9)` for AWS's errors, the message otherwise.
+    public fn describe(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        match (this) {
+            AwsError.Service(s) => {
+                out.append(if (s.code.length > 0) s.code.view() else "error")?;
+                out.append(" (HTTP ")?;
+                out.appendNumber(s.status)?;
+                out.append(")")?;
+                if (s.message.length > 0) {
+                    out.append(": ")?;
+                    out.append(s.message.view())?;
+                }
+                if (s.requestId.length > 0) {
+                    out.append(" (request ")?;
+                    out.append(s.requestId.view())?;
+                    out.append(")")?;
+                }
+                return Ok();
+            }
+            AwsError.Http(e) => {
+                out.append("HTTP: ")?;
+                out.append(HttpErrors.describe(e))?;
+                return Ok();
+            }
+            _ => {
+                out.append(this.message())?;
+                return Ok();
+            }
+        }
+    }
+
+    /// The description of `describe` as a new string.
+    public fn toText(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        this.describe(mut out)?;
+        return Ok(out);
+    }
+}
+
+fn isThrottlingCode(code: StringView) -> bool => match (code) {
+    "Throttling" => true,
+    "ThrottlingException" => true,
+    "ThrottledException" => true,
+    "RequestThrottledException" => true,
+    "TooManyRequestsException" => true,
+    "ProvisionedThroughputExceededException" => true,
+    "TransactionInProgressException" => true,
+    "RequestLimitExceeded" => true,
+    "BandwidthLimitExceeded" => true,
+    "LimitExceededException" => true,
+    "RequestThrottled" => true,
+    "SlowDown" => true,
+    "PriorRequestNotComplete" => true,
+    "EC2ThrottledException" => true,
+    _ => false,
+};
+
+fn isTransientCode(code: StringView) -> bool => match (code) {
+    "RequestTimeout" => true,
+    "RequestTimeoutException" => true,
+    "InternalError" => true,
+    "InternalFailure" => true,
+    "ServiceUnavailable" => true,
+    _ => false,
+};
+
+fn isMissingCode(code: StringView) -> bool => match (code) {
+    "NoSuchKey" => true,
+    "NoSuchBucket" => true,
+    "NoSuchUpload" => true,
+    "NotFound" => true,
+    "NotFoundException" => true,
+    "QueueDoesNotExist" => true,
+    "AWS.SimpleQueueService.NonExistentQueue" => true,
+    _ => false,
+};
+
+/// Whether a request that failed in transport may be sent again: the network failed, the answer was cut short or
+/// the stream was reset. A bad URL, a refused field or a closed client fail the same way every time.
+fn isTransientHttp(e: borrow HttpError) -> bool => match (e) {
+    HttpError.Net(_) => true,
+    HttpError.NoAddress => true,
+    HttpError.Reset(_) => true,
+    HttpError.Response(_) => true,
+    _ => false,
+};

@@ -1,0 +1,186 @@
+// A request to AWS before it is signed and sent: method, URL parts, fields and body.
+import httpclient.Method;
+import httpclient.Methods;
+
+/// A request to AWS: its method, `https` or `http`, host (with its port, if any), encoded path, query parameters
+/// (decoded), header fields and body. The signer reads it; the transport sends it with the signer's fields added.
+public struct AwsRequest {
+    public method: Method;
+    /// `https` when true, `http` otherwise.
+    public secure: bool;
+    /// The authority, as the `Host` field carries it: `sqs.us-east-1.amazonaws.com`, `127.0.0.1:9000`.
+    public host: String;
+    /// The path, already URI-encoded, starting with `/`.
+    public path: String;
+    /// The query's parameters, decoded, in the order they were added.
+    public query: Vector<Pair>;
+    /// The header fields, without `Host`, which comes from `host`.
+    public headers: Vector<Pair>;
+    public body: Vector<u8>;
+
+    /// A request for `url`, an absolute `https://` or `http://` URL: its path is kept as it is written (already
+    /// encoded), its query is decoded into parameters.
+    public fn create(method: Method, url: StringView) -> Result<AwsRequest, AwsError> {
+        let parts = UrlText.split(url) ?? { return Err(AwsError.config("not an absolute http:// or https:// URL")); };
+        var request = AwsRequest {
+            method: method,
+            secure: parts.secure,
+            host: String.from(parts.host)?,
+            path: String.from(if (parts.path.length == 0) "/" else parts.path)?,
+            query: Vector<Pair>.create(),
+            headers: Vector<Pair>.create(),
+            body: Vector<u8>.create(),
+        };
+        if (parts.query.length > 0) {
+            for (item in parts.query.split("&")) {
+                if (item.length == 0) {
+                    continue;
+                }
+                var name = item;
+                var value: StringView = "";
+                match (item.splitOnce("=")) {
+                    Some(h) => {
+                        name = h.left;
+                        value = h.right;
+                    }
+                    null => {}
+                }
+                let n = uriDecoded(name, true)? ?? {
+                    return Err(AwsError.config("a malformed escape in the URL's query"));
+                };
+                let v = uriDecoded(value, true)? ??
+                    { return Err(AwsError.config("a malformed escape in the URL's query")); };
+                request.query.push(Pair { name: n, value: v })?;
+            }
+        }
+        return Ok(request);
+    }
+
+    /// Adds the header field `name: value`.
+    public fn header(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> {
+        this.headers.push(Pair.of(name, value)?)?;
+        return Ok();
+    }
+
+    /// Adds the query parameter `name=value` (decoded; it is encoded when the URL is written).
+    public fn param(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> {
+        this.query.push(Pair.of(name, value)?)?;
+        return Ok();
+    }
+
+    /// The method's name: `GET`, `PUT`, …
+    public fn methodName(borrow this) -> StringView => Methods.token(this.method);
+
+    /// The value of the header field `name`, compared without case, or null.
+    public fn headerValue(borrow this, name: StringView) -> StringView? => Pairs.find(this.headers.view(), name);
+
+    /// The query as it goes on the wire: each parameter's name and value URI-encoded, in order, joined with `&`.
+    public fn queryText(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        for (i in 0..this.query.length) {
+            if (i > 0) {
+                out.append("&")?;
+            }
+            uriEncode(mut out, this.query[i].name.bytes(), false)?;
+            out.append("=")?;
+            uriEncode(mut out, this.query[i].value.bytes(), false)?;
+        }
+        return Ok(out);
+    }
+
+    /// The whole URL: `https://host/path?query`.
+    public fn url(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        out.append(if (this.secure) "https://" else "http://")?;
+        out.append(this.host.view())?;
+        out.append(this.path.view())?;
+        if (this.query.length > 0) {
+            out.append("?")?;
+            let q = this.queryText()?;
+            out.append(q.view())?;
+        }
+        return Ok(out);
+    }
+}
+
+/// The parts of an absolute URL's text.
+public struct UrlParts<region r> {
+    public secure: bool;
+    /// The authority: host and port, without user information.
+    public host: StringView<r>;
+    /// The path, as written; empty when the URL has none.
+    public path: StringView<r>;
+    /// The query, without `?`; empty when there is none.
+    public query: StringView<r>;
+}
+
+/// URL text.
+public struct UrlText {
+    /// The parts of `url`, an absolute `http://` or `https://` URL, or null. A fragment is dropped.
+    public fn split<region r>(url: StringView<r>) -> UrlParts<r>? {
+        var rest = url;
+        var secure = false;
+        if (rest.length >= 8 && rest[0..8].equalsIgnoreAsciiCase("https://")) {
+            secure = true;
+            rest = rest[8..rest.length];
+        } else if (rest.length >= 7 && rest[0..7].equalsIgnoreAsciiCase("http://")) {
+            rest = rest[7..rest.length];
+        } else {
+            return null;
+        }
+        match (rest.indexOf("#")) {
+            Some(i) => { rest = rest[0..i]; }
+            null => {}
+        }
+        var end = rest.length;
+        for (i in 0..rest.length) {
+            let b = rest.bytes()[i];
+            if (b == '/' || b == '?') {
+                end = i;
+                break;
+            }
+        }
+        let host = rest[0..end];
+        if (host.length == 0 || host.contains("@")) {
+            return null;
+        }
+        let after = rest[end..rest.length];
+        var path = after;
+        var query: StringView<r> = "";
+        match (after.indexOf("?")) {
+            Some(i) => {
+                path = after[0..i];
+                query = after[i + 1..after.length];
+            }
+            null => {}
+        }
+        return Some(UrlParts { secure: secure, host: host, path: path, query: query });
+    }
+
+    /// The host of an authority, without its port: `[::1]` for `[::1]:9000`, `minio` for `minio:9000`.
+    public fn hostOnly<region r>(authority: StringView<r>) -> StringView<r> {
+        if (authority.startsWith("[")) {
+            return match (authority.indexOf("]")) {
+                Some(i) => authority[0..i + 1],
+                null => authority,
+            };
+        }
+        return match (authority.lastIndexOf(":")) {
+            Some(i) => authority[0..i],
+            null => authority,
+        };
+    }
+}
+
+/// An HTTP answer from AWS, copied out of the connection: its status, header fields (names as sent) and body.
+public struct AwsResponse {
+    public status: u16;
+    public headers: Vector<Pair>;
+    public body: Vector<u8>;
+
+    /// The value of the header field `name`, compared without case, or null.
+    public fn header(borrow this, name: StringView) -> StringView? => Pairs.find(this.headers.view(), name);
+
+    /// The body as text, or `""` when it is not UTF-8.
+    public fn text(borrow this) -> StringView => StringView.fromUtf8(this.body.view()) ?? "";
+}

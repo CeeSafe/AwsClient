@@ -1,0 +1,48 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "ceetls"
+source = "git+https://github.com/CeeSafe/ceetls.git"
+commit = "972652bc7c8bb7562f1bcc7f044b8a350507b120"
+hash = "sha256:b53034b4faa164418aec83d85a3305c8482e89990a046656a6cd9b0879d4e01e"
+
+[[package]]
+name = "ceetls_web"
+source = "git+https://github.com/CeeSafe/ceetls.git"
+commit = "972652bc7c8bb7562f1bcc7f044b8a350507b120"
+dir = "web"
+hash = "sha256:8e7dd1b7ccf5318c1951206124fb72f857878347803db747ecbc6c72aa8197a2"
+
+[[package]]
+name = "encoding"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "01b4db649d4ba2c195dd416c52a5d2ccad9b3517"
+dir = "encoding"
+hash = "sha256:bba291a4b8e83d4a62a062e92827301ac87c67d0dc5a2f105302a1cfbc51eb4b"
+
+[[package]]
+name = "httpclient"
+source = "git+https://github.com/CeeSafe/httpclient.git"
+commit = "a2d76ff5c9b73653c29037461f250361d8089350"
+hash = "sha256:b02e5cd819d5aa562ee180d84326a71690d91df6cb00914c35a82003c29958b5"
+
+[[package]]
+name = "json"
+source = "git+https://github.com/CeeSafe/CeeSafeLibs.git"
+commit = "01b4db649d4ba2c195dd416c52a5d2ccad9b3517"
+dir = "json"
+hash = "sha256:c83d0d607d2f50248e5f8b27fc0974cababf8d37c240d3d57ac2117baf7f4617"
+
+[[package]]
+name = "web_core"
+source = "git+https://github.com/CeeSafe/CeeSafe.Web.git"
+commit = "63dbf262a6bf40f773b195371c62fbba88f7dd43"
+dir = "packages/web_core"
+hash = "sha256:ab385a247f9bb9bc981c642e71eb314f2809aaa9331ec053eecbf4b408c3e451"
+
+[[package]]
+name = "web_transport"
+source = "git+https://github.com/CeeSafe/CeeSafe.Web.git"
+commit = "63dbf262a6bf40f773b195371c62fbba88f7dd43"
+dir = "packages/web_transport"
+hash = "sha256:57e84fb11a709f2da105b0f2fbcb6cc4e53d44e82ac92ba51d7c263df792b29a"

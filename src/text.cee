@@ -1,0 +1,374 @@
+// Text helpers shared by the signer and the clients: hexadecimal, SigV4's URI encoding, byte order of names, and
+// the dates AWS writes (ISO 8601's basic form for SigV4, RFC 3339 in XML and JSON, RFC 7231 in HTTP fields).
+
+const HEX_DIGITS: StringView = "0123456789abcdef";
+const HEX_UPPER: StringView = "0123456789ABCDEF";
+
+/// One header or query parameter, or any other name with a value.
+public struct Pair {
+    public name: String;
+    public value: String;
+
+    /// A pair holding copies of `name` and `value`.
+    public fn of(name: StringView, value: StringView) -> Result<Pair, AllocError> =>
+        Ok(Pair { name: String.from(name)?, value: String.from(value)? });
+
+    /// A copy.
+    public fn clone(borrow this) -> Result<Pair, AllocError> => Pair.of(this.name.view(), this.value.view());
+}
+
+/// Lookups in lists of pairs.
+public struct Pairs {
+    /// The value of the first pair named `name`, compared without ASCII case, or null.
+    public fn find<region r>(pairs: Slice<r, Pair>, name: StringView) -> StringView<r>? {
+        for (i in 0..pairs.length) {
+            if (pairs[i].name.view().equalsIgnoreAsciiCase(name)) {
+                return Some(pairs[i].value.view());
+            }
+        }
+        return null;
+    }
+
+    /// A copy of every pair.
+    public fn cloneAll(pairs: Slice<Pair>) -> Result<Vector<Pair>, AllocError> {
+        var out = Vector<Pair>.withCapacity(pairs.length)?;
+        for (i in 0..pairs.length) {
+            out.push(pairs[i].clone()?)?;
+        }
+        return Ok(out);
+    }
+}
+
+/// Lowercase hexadecimal of `bytes`, appended to `out`.
+public fn appendHex(out: borrow mut String, bytes: Slice<u8>) -> Result<void, AllocError> {
+    let digits = HEX_DIGITS.bytes();
+    var pair = [0u8; 2];
+    for (b in bytes) {
+        pair[0] = digits[(b >> 4) as usize];
+        pair[1] = digits[(b & 15) as usize];
+        out.append(StringView.fromUtf8(pair[..]) ?? "")?;
+    }
+    return Ok();
+}
+
+/// Lowercase hexadecimal of `bytes`.
+public fn hexOf(bytes: Slice<u8>) -> Result<String, AllocError> {
+    var out = String.withCapacity(bytes.length * 2)?;
+    appendHex(mut out, bytes)?;
+    return Ok(out);
+}
+
+/// The lowercase hexadecimal SHA-256 of `bytes`.
+public fn sha256Hex(bytes: Slice<u8>) -> Result<String, AllocError> {
+    let digest = Sha256.of(bytes);
+    return hexOf(digest[..]);
+}
+
+/// Whether `b` is one of RFC 3986's unreserved characters, which SigV4 never escapes: `A`–`Z`, `a`–`z`, `0`–`9`,
+/// `-`, `.`, `_` and `~`.
+public fn isUnreserved(b: u8) -> bool =>
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' ||
+        b == '~';
+
+/// Appends `bytes` URI-encoded as SigV4 wants: every byte but the unreserved ones as `%XY` with uppercase hex digits,
+/// a space as `%20`; with `keepSlash`, `/` stays as it is (an S3 key in a path).
+public fn uriEncode(out: borrow mut String, bytes: Slice<u8>, keepSlash: bool) -> Result<void, AllocError> {
+    let upper = HEX_UPPER.bytes();
+    var escape = [0u8; 3];
+    escape[0] = '%';
+    var start: usize = 0;
+    for (i in 0..bytes.length) {
+        let b = bytes[i];
+        if (isUnreserved(b) || (keepSlash && b == '/')) {
+            continue;
+        }
+        if (i > start) {
+            out.append(StringView.fromUtf8(bytes[start..i]) ?? "")?;
+        }
+        escape[1] = upper[(b >> 4) as usize];
+        escape[2] = upper[(b & 15) as usize];
+        out.append(StringView.fromUtf8(escape[..]) ?? "")?;
+        start = i + 1;
+    }
+    if (start < bytes.length) {
+        // The run since the last escape is unreserved ASCII, so it is UTF-8.
+        out.append(StringView.fromUtf8(bytes[start..bytes.length]) ?? "")?;
+    }
+    return Ok();
+}
+
+/// `text` URI-encoded (see `uriEncode`).
+public fn uriEncoded(text: StringView, keepSlash: bool) -> Result<String, AllocError> {
+    var out = String.create();
+    uriEncode(mut out, text.bytes(), keepSlash)?;
+    return Ok(out);
+}
+
+/// `%XY` escapes in `text` decoded, and `+` as a space when `plusIsSpace`. Null when an escape is malformed or the
+/// result is not UTF-8.
+public fn uriDecoded(text: StringView, plusIsSpace: bool) -> Result<String?, AllocError> {
+    let bytes = text.bytes();
+    var out = Vector<u8>.withCapacity(bytes.length)?;
+    var i: usize = 0;
+    while (i < bytes.length) {
+        let b = bytes[i];
+        if (b == '%') {
+            if (i + 2 >= bytes.length) {
+                return Ok(null);
+            }
+            let hi = hexValue(bytes[i + 1]) ?? { return Ok(null); };
+            let lo = hexValue(bytes[i + 2]) ?? { return Ok(null); };
+            out.push(hi * 16 + lo)?;
+            i += 3;
+        } else if (b == '+' && plusIsSpace) {
+            out.push(' ')?;
+            i += 1;
+        } else {
+            out.push(b)?;
+            i += 1;
+        }
+    }
+    return match (String.fromUtf8(out)) {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => Ok(null),
+    };
+}
+
+fn hexValue(c: u8) -> u8? {
+    if (c >= '0' && c <= '9') {
+        return Some(c - '0');
+    }
+    if (c >= 'a' && c <= 'f') {
+        return Some(c - 'a' + 10);
+    }
+    if (c >= 'A' && c <= 'F') {
+        return Some(c - 'A' + 10);
+    }
+    return null;
+}
+
+/// Negative, zero or positive as `a` sorts before, with or after `b`, byte by byte.
+public fn compareBytes(a: Slice<u8>, b: Slice<u8>) -> i32 {
+    let n = a.length.min(b.length);
+    for (i in 0..n) {
+        if (a[i] != b[i]) {
+            return if (a[i] < b[i]) -1 else 1;
+        }
+    }
+    if (a.length == b.length) {
+        return 0;
+    }
+    return if (a.length < b.length) -1 else 1;
+}
+
+/// `text` with ASCII letters in lowercase.
+public fn lowercase(text: StringView) -> Result<String, AllocError> {
+    var bytes = Vector<u8>.withCapacity(text.length)?;
+    for (b in text.bytes()) {
+        bytes.push(if (b >= 'A' && b <= 'Z') b + 32 else b)?;
+    }
+    // Only ASCII letters changed, so the bytes are still UTF-8.
+    return match (String.fromUtf8(bytes)) {
+        Ok(s) => Ok(s),
+        Err(_) => String.from(text),
+    };
+}
+
+/// A date and time in UTC, broken into its fields.
+public struct DateTime {
+    public year: i64;
+    public month: u32;
+    public day: u32;
+    public hour: u32;
+    public minute: u32;
+    public second: u32;
+
+    /// The fields of `seconds` since 1970-01-01T00:00:00Z (H. Hinnant's `civil_from_days`).
+    public fn fromUnix(seconds: i64) -> DateTime {
+        var days = seconds / 86400;
+        var rest = seconds % 86400;
+        if (rest < 0) {
+            rest += 86400;
+            days -= 1;
+        }
+        let z = days + 719468;
+        let era = (if (z >= 0) z else z - 146096) / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if (mp < 10) mp + 3 else mp - 9;
+        let y = yoe + era * 400 + (if (m <= 2) 1 else 0);
+        return DateTime {
+            year: y,
+            month: truncate<u32>(m),
+            day: truncate<u32>(d),
+            hour: truncate<u32>(rest / 3600),
+            minute: truncate<u32>(rest % 3600 / 60),
+            second: truncate<u32>(rest % 60),
+        };
+    }
+
+    /// The seconds since 1970-01-01T00:00:00Z (H. Hinnant's `days_from_civil`).
+    public fn toUnix(borrow this) -> i64 {
+        let m = this.month as i64;
+        let y = this.year - (if (m <= 2) 1 else 0);
+        let era = (if (y >= 0) y else y - 399) / 400;
+        let yoe = y - era * 400;
+        let mp = if (m > 2) m - 3 else m + 9;
+        let doy = (153 * mp + 2) / 5 + (this.day as i64) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        return days * 86400 + (this.hour as i64) * 3600 + (this.minute as i64) * 60 + (this.second as i64);
+    }
+}
+
+fn appendDigits(out: borrow mut String, value: i64, width: u32) -> Result<void, AllocError> {
+    var digits = [0u8; 20];
+    var n = value.unsignedAbs();
+    var at: usize = 20;
+    loop {
+        at -= 1;
+        digits[at] = '0' + truncate<u8>(n % 10);
+        n /= 10;
+        if (n == 0) {
+            break;
+        }
+    }
+    while ((20 - at) < (width as usize)) {
+        at -= 1;
+        digits[at] = '0';
+    }
+    out.append(StringView.fromUtf8(digits[at..20]) ?? "")?;
+    return Ok();
+}
+
+/// SigV4's time stamp, ISO 8601's basic form in UTC: `20150830T123600Z`.
+public fn amzDate(seconds: i64) -> Result<String, AllocError> {
+    let t = DateTime.fromUnix(seconds);
+    var out = String.withCapacity(16)?;
+    appendDigits(mut out, t.year, 4)?;
+    appendDigits(mut out, t.month as i64, 2)?;
+    appendDigits(mut out, t.day as i64, 2)?;
+    out.append("T")?;
+    appendDigits(mut out, t.hour as i64, 2)?;
+    appendDigits(mut out, t.minute as i64, 2)?;
+    appendDigits(mut out, t.second as i64, 2)?;
+    out.append("Z")?;
+    return Ok(out);
+}
+
+const MONTHS: [StringView; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS: [StringView; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
+/// An HTTP date (RFC 7231's IMF-fixdate): `Fri, 24 May 2013 00:00:00 GMT`.
+public fn httpDate(seconds: i64) -> Result<String, AllocError> {
+    let t = DateTime.fromUnix(seconds);
+    var days = seconds / 86400;
+    if (seconds % 86400 < 0) {
+        days -= 1;
+    }
+    var weekday = days % 7;
+    if (weekday < 0) {
+        weekday += 7;
+    }
+    var out = String.withCapacity(29)?;
+    out.append(WEEKDAYS[truncate<usize>(weekday)])?;
+    out.append(", ")?;
+    appendDigits(mut out, t.day as i64, 2)?;
+    out.append(" ")?;
+    out.append(MONTHS[(t.month - 1) as usize])?;
+    out.append(" ")?;
+    appendDigits(mut out, t.year, 4)?;
+    out.append(" ")?;
+    appendDigits(mut out, t.hour as i64, 2)?;
+    out.append(":")?;
+    appendDigits(mut out, t.minute as i64, 2)?;
+    out.append(":")?;
+    appendDigits(mut out, t.second as i64, 2)?;
+    out.append(" GMT")?;
+    return Ok(out);
+}
+
+fn digitsAt(bytes: Slice<u8>, at: usize, count: usize) -> u32? {
+    if (at + count > bytes.length) {
+        return null;
+    }
+    var n: u32 = 0;
+    for (i in at..at + count) {
+        let b = bytes[i];
+        if (b < '0' || b > '9') {
+            return null;
+        }
+        n = n * 10 + ((b - '0') as u32);
+    }
+    return Some(n);
+}
+
+/// The seconds since 1970 of an RFC 3339 time in UTC as S3 and SQS write them, `2009-10-12T17:50:30.000Z`
+/// (fractions are dropped; an offset other than `Z` is applied), or null.
+public fn parseIsoDate(text: StringView) -> i64? {
+    let b = text.trim().bytes();
+    if (b.length < 19 || b[4] != '-' || b[7] != '-' || (b[10] != 'T' && b[10] != 't' && b[10] != ' ') || b[13] != ':' ||
+        b[16] != ':') {
+        return null;
+    }
+    let t = DateTime {
+        year: (digitsAt(b, 0, 4) ?? { return null; }) as i64,
+        month: digitsAt(b, 5, 2) ?? { return null; },
+        day: digitsAt(b, 8, 2) ?? { return null; },
+        hour: digitsAt(b, 11, 2) ?? { return null; },
+        minute: digitsAt(b, 14, 2) ?? { return null; },
+        second: digitsAt(b, 17, 2) ?? { return null; },
+    };
+    if (t.month < 1 || t.month > 12 || t.day < 1 || t.day > 31) {
+        return null;
+    }
+    var at: usize = 19;
+    if (at < b.length && b[at] == '.') {
+        at += 1;
+        while (at < b.length && b[at] >= '0' && b[at] <= '9') {
+            at += 1;
+        }
+    }
+    var offset: i64 = 0;
+    if (at < b.length && (b[at] == '+' || b[at] == '-')) {
+        let hours = digitsAt(b, at + 1, 2) ?? { return null; };
+        let minutes = digitsAt(b, at + 4, 2) ?? { return null; };
+        offset = (hours as i64) * 3600 + (minutes as i64) * 60;
+        if (b[at] == '-') {
+            offset = -offset;
+        }
+    }
+    return Some(t.toUnix() - offset);
+}
+
+/// The seconds since 1970 of an HTTP date, `Wed, 12 Oct 2009 17:50:00 GMT` (RFC 7231's IMF-fixdate), or null.
+public fn parseHttpDate(text: StringView) -> i64? {
+    let b = text.trim().bytes();
+    // "Wed, 12 Oct 2009 17:50:00 GMT"
+    if (b.length < 29 || b[3] != ',' || b[4] != ' ' || b[7] != ' ' || b[11] != ' ' || b[16] != ' ' || b[19] != ':' ||
+        b[22] != ':') {
+        return null;
+    }
+    let name = StringView.fromUtf8(b[8..11]) ?? { return null; };
+    var month: u32 = 0;
+    for (i in 0..12) {
+        if (MONTHS[i] == name) {
+            month = truncate<u32>(i + 1);
+        }
+    }
+    if (month == 0) {
+        return null;
+    }
+    let t = DateTime {
+        year: (digitsAt(b, 12, 4) ?? { return null; }) as i64,
+        month: month,
+        day: digitsAt(b, 5, 2) ?? { return null; },
+        hour: digitsAt(b, 17, 2) ?? { return null; },
+        minute: digitsAt(b, 20, 2) ?? { return null; },
+        second: digitsAt(b, 23, 2) ?? { return null; },
+    };
+    return Some(t.toUnix());
+}

@@ -1,0 +1,314 @@
+// SigV4 against AWS's published examples: the SigV4 test suite (aws-sig-v4-test-suite: service `service` in
+// us-east-1, at 20150830T123600Z, key AKIDEXAMPLE), the IAM ListUsers walk-through of the IAM user guide, and S3's
+// header-signing and presigned-URL examples (key AKIAIOSFODNN7EXAMPLE, bucket examplebucket, at 20130524T000000Z).
+import httpclient.Method;
+
+const SUITE_KEY: StringView = "AKIDEXAMPLE";
+const SUITE_SECRET: StringView = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+const SUITE_TIME: i64 = 1440938160; // 2015-08-30T12:36:00Z
+const S3_KEY: StringView = "AKIAIOSFODNN7EXAMPLE";
+const S3_SECRET: StringView = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const S3_TIME: i64 = 1369353600; // 2013-05-24T00:00:00Z
+
+fn suiteRequest(method: Method, url: StringView) -> AwsRequest => AwsRequest.create(method, url)!;
+
+fn suiteSign(request: borrow AwsRequest) -> Signature {
+    let credentials = Credentials.create(SUITE_KEY, SUITE_SECRET)!;
+    let options = SigningOptions.create("us-east-1", "service")!;
+    return SigV4.sign(request, credentials, options, SUITE_TIME)!;
+}
+
+fn suiteSignature(method: Method, url: StringView) -> String {
+    let request = suiteRequest(method, url);
+    return suiteSign(request).signature;
+}
+
+fn added(signature: borrow Signature, name: StringView) -> String => String.from(Pairs.find(signature.added.view(), name) ?? "")!;
+
+@test
+fn suiteGetVanilla() -> Result<void, TestFailure> {
+    let request = suiteRequest(Method.Get, "https://example.amazonaws.com/");
+    let s = suiteSign(request);
+    Check.equalText(
+        "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        s.canonicalRequest.view(),
+    )?;
+    Check.equalText(
+        "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\nbb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63",
+        s.stringToSign.view(),
+    )?;
+    Check.equalText("5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31", s.signature.view())?;
+    Check.equalText(
+        "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31",
+        added(s, "Authorization").view(),
+    )?;
+    Check.equalText("20150830T123600Z", added(s, "X-Amz-Date").view())?;
+    return Ok();
+}
+
+@test
+fn suiteQueryOrder() -> Result<void, TestFailure> {
+    let s = suiteSignature(Method.Get, "https://example.amazonaws.com/?Param2=value2&Param1=value1");
+    return Check.equalText("b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500", s.view());
+}
+
+@test
+fn suiteEmptyQueryKey() -> Result<void, TestFailure> {
+    let s = suiteSignature(Method.Get, "https://example.amazonaws.com/?Param1=value1");
+    return Check.equalText("a67d582fa61cc504c4bae71f336f98b97f1ea3c7a6bfe1b6e45aec72011b9aeb", s.view());
+}
+
+@test
+fn suiteUnreservedPath() -> Result<void, TestFailure> {
+    let s = suiteSignature(
+        Method.Get,
+        "https://example.amazonaws.com/-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    );
+    return Check.equalText("07ef7494c76fa4850883e2b006601f940f8a34d404d0cfa977f52a65bbf5f24f", s.view());
+}
+
+@test
+fn suiteUnreservedQuery() -> Result<void, TestFailure> {
+    let s = suiteSignature(
+        Method.Get,
+        "https://example.amazonaws.com/?-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz=-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    );
+    return Check.equalText("9c3e54bfcdf0b19771a7f523ee5669cdf59bc7cc0884027167c21bb143a40197", s.view());
+}
+
+@test
+fn suiteUtf8Path() -> Result<void, TestFailure> {
+    // The suite's request line is `GET /ሴ`, a path not yet encoded, which the canonical URI encodes once. (A path
+    // that went on the wire encoded, `/%E1%88%B4`, is encoded once more, as the SDKs do outside S3.)
+    var request = suiteRequest(Method.Get, "https://example.amazonaws.com/");
+    request.path = String.from("/\u{1234}")!;
+    let s = suiteSign(request);
+    Check.isTrue(s.canonicalRequest.view().startsWith("GET\n/%E1%88%B4\n"), "encoded once")?;
+    return Check.equalText("8318018e0b0f223aa2bbf98705b62bb787dc9c0e678f255a891fd03141be5d85", s.signature.view());
+}
+
+@test
+fn suiteUtf8Query() -> Result<void, TestFailure> {
+    let s = suiteSignature(Method.Get, "https://example.amazonaws.com/?%E1%88%B4=bar");
+    return Check.equalText("2cdec8eed098649ff3a119c94853b13c643bcf08f8b0a1d91e12c9027818dd04", s.view());
+}
+
+@test
+fn suiteSpaceInPath() -> Result<void, TestFailure> {
+    // The suite's request line is `GET /example space/`: the path before encoding.
+    var request = suiteRequest(Method.Get, "https://example.amazonaws.com/");
+    request.path = String.from("/example space/")!;
+    let s = suiteSign(request);
+    return Check.equalText("652487583200325589f1fba4c7e578f72c47cb61beeca81406b39ddec1366741", s.signature.view());
+}
+
+@test
+fn suiteNormalizedPaths() -> Result<void, TestFailure> {
+    // get-relative-relative, get-slash and get-slash-dot-slash sign as get-vanilla.
+    let vanilla = "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31";
+    let relative = suiteSignature(Method.Get, "https://example.amazonaws.com/example1/example2/../..");
+    Check.equalText(vanilla, relative.view())?;
+    let slash = suiteSignature(Method.Get, "https://example.amazonaws.com//");
+    Check.equalText(vanilla, slash.view())?;
+    let dot = suiteSignature(Method.Get, "https://example.amazonaws.com/./");
+    return Check.equalText(vanilla, dot.view());
+}
+
+@test
+fn suitePostVanilla() -> Result<void, TestFailure> {
+    let s = suiteSignature(Method.Post, "https://example.amazonaws.com/");
+    return Check.equalText("5da7c1a2acd57cee7505fc6676e4e544621c30862966e37dddb68e92efbe5d6b", s.view());
+}
+
+@test
+fn suitePostVanillaQuery() -> Result<void, TestFailure> {
+    let s = suiteSignature(Method.Post, "https://example.amazonaws.com/?Param1=value1");
+    return Check.equalText("28038455d6de14eafc1f9222cf5aa6f1a96197d7deb8263271d420d138af7f11", s.view());
+}
+
+@test
+fn suitePostForm() -> Result<void, TestFailure> {
+    var request = suiteRequest(Method.Post, "https://example.amazonaws.com/");
+    request.header("Content-Type", "application/x-www-form-urlencoded")!;
+    request.body.extend("Param1=value1".bytes())!;
+    let s = suiteSign(request);
+    return Check.equalText("ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a", s.signature.view());
+}
+
+@test
+fn suiteHeaderValueCase() -> Result<void, TestFailure> {
+    var request = suiteRequest(Method.Post, "https://example.amazonaws.com/");
+    request.header("My-Header1", "VALUE1")!;
+    let s = suiteSign(request);
+    return Check.equalText("cdbc9802e29d2942e5e10b5bccfdd67c5f22c7c4e8ae67b53629efa58b974b7d", s.signature.view());
+}
+
+@test
+fn suiteHeaderKeySort() -> Result<void, TestFailure> {
+    var request = suiteRequest(Method.Post, "https://example.amazonaws.com/");
+    request.header("My-Header1", "value1")!;
+    let s = suiteSign(request);
+    return Check.equalText("c5410059b04c1ee005303aed430f6e6645f61f4dc9e1461ec8f8916fdf18852c", s.signature.view());
+}
+
+@test
+fn suiteHeaderValueTrim() -> Result<void, TestFailure> {
+    var request = suiteRequest(Method.Get, "https://example.amazonaws.com/");
+    request.header("My-Header1", " value1")!;
+    request.header("My-Header2", " \"a   b   c\"")!;
+    let s = suiteSign(request);
+    Check.isTrue(s.canonicalRequest.view().contains("my-header2:\"a b c\"\n"), "runs of spaces made one")?;
+    return Check.equalText("acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736", s.signature.view());
+}
+
+@test
+fn suiteHeaderDuplicates() -> Result<void, TestFailure> {
+    var request = suiteRequest(Method.Get, "https://example.amazonaws.com/");
+    request.header("My-Header1", "value2")!;
+    request.header("My-Header1", "value2")!;
+    request.header("My-Header1", "value1")!;
+    let s = suiteSign(request);
+    Check.isTrue(s.canonicalRequest.view().contains("my-header1:value2,value2,value1\n"), "joined in order")?;
+    return Check.equalText("c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea", s.signature.view());
+}
+
+@test
+fn suiteSessionToken() -> Result<void, TestFailure> {
+    let token = "AQoDYXdzEPT//////////wEXAMPLEtc764bNrC9SAPBSM22wDOk4x4HIZ8j4FZTwdQWLWsKWHGBuFqwAeMicRXmxfpSPfIeoIYRqTflfKD8YUuwthAx7mSEI/qkPpKPi/kMcGdQrmGdeehM4IC1NtBmUpp2wUE8phUZampKsburEDy0KPkyQDYwT7WZ0wq5VSXDvp75YU9HFvlRd8Tx6q6fE8YQcHNVXAkiY9q6d+xo0rKwT38xVqr7ZD0u0iPPkUL64lIZbqBAz+scqKmlzm8FDrypNC9Yjc8fPOLn9FX9KSYvKTr4rvx3iSIlTJabIQwj2ICCR/oLxBA==";
+    let request = suiteRequest(Method.Post, "https://example.amazonaws.com/");
+    let credentials = Credentials.withToken(SUITE_KEY, SUITE_SECRET, token)!;
+    let options = SigningOptions.create("us-east-1", "service")!;
+    let s = SigV4.sign(request, credentials, options, SUITE_TIME)!;
+    Check.equalText("host;x-amz-date;x-amz-security-token", s.signedHeaders.view())?;
+    Check.equalText(token, added(s, "X-Amz-Security-Token").view())?;
+    return Check.equalText("85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead", s.signature.view());
+}
+
+@test
+fn iamListUsers() -> Result<void, TestFailure> {
+    // The IAM user guide's walk-through of a signed request.
+    var request = AwsRequest.create(Method.Get, "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08")!;
+    request.header("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")!;
+    let credentials = Credentials.create(SUITE_KEY, SUITE_SECRET)!;
+    let options = SigningOptions.create("us-east-1", "iam")!;
+    let s = SigV4.sign(request, credentials, options, SUITE_TIME)!;
+    Check.equalText(
+        "GET\n/\nAction=ListUsers&Version=2010-05-08\ncontent-type:application/x-www-form-urlencoded; charset=utf-8\nhost:iam.amazonaws.com\nx-amz-date:20150830T123600Z\n\ncontent-type;host;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        s.canonicalRequest.view(),
+    )?;
+    let hash = sha256Hex(s.canonicalRequest.bytes())!;
+    Check.equalText("f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59", hash.view())?;
+    let key = SigV4.signingKey(SUITE_SECRET, "20150830", "us-east-1", "iam")!;
+    let keyHex = hexOf(key[..])!;
+    Check.equalText("c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9", keyHex.view())?;
+    return Check.equalText("5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7", s.signature.view());
+}
+
+fn s3Sign(request: borrow AwsRequest) -> Signature {
+    let credentials = Credentials.create(S3_KEY, S3_SECRET)!;
+    let options = SigningOptions.forS3("us-east-1")!;
+    return SigV4.sign(request, credentials, options, S3_TIME)!;
+}
+
+@test
+fn s3GetObject() -> Result<void, TestFailure> {
+    var request = AwsRequest.create(Method.Get, "https://examplebucket.s3.amazonaws.com/test.txt")!;
+    request.header("Range", "bytes=0-9")!;
+    let s = s3Sign(request);
+    Check.equalText(
+        "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        s.canonicalRequest.view(),
+    )?;
+    Check.equalText(
+        "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972",
+        s.stringToSign.view(),
+    )?;
+    Check.equalText(EMPTY_SHA256, added(s, "x-amz-content-sha256").view())?;
+    return Check.equalText("f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41", s.signature.view());
+}
+
+@test
+fn s3PutObject() -> Result<void, TestFailure> {
+    // The key `test$file.text`, encoded once in the path, as S3 signs it.
+    var request = AwsRequest.create(Method.Put, "https://examplebucket.s3.amazonaws.com/test%24file.text")!;
+    request.header("Date", "Fri, 24 May 2013 00:00:00 GMT")!;
+    request.header("x-amz-storage-class", "REDUCED_REDUNDANCY")!;
+    request.body.extend("Welcome to Amazon S3.".bytes())!;
+    let s = s3Sign(request);
+    Check.equalText("44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072", s.payloadHash.view())?;
+    Check.equalText("date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class", s.signedHeaders.view())?;
+    Check.isTrue(s.canonicalRequest.view().startsWith("PUT\n/test%24file.text\n\n"), "the path is encoded once")?;
+    return Check.equalText("98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd", s.signature.view());
+}
+
+@test
+fn s3GetBucketLifecycle() -> Result<void, TestFailure> {
+    let request = AwsRequest.create(Method.Get, "https://examplebucket.s3.amazonaws.com/?lifecycle")!;
+    let s = s3Sign(request);
+    Check.isTrue(s.canonicalRequest.view().startsWith("GET\n/\nlifecycle=\n"), "a parameter without a value")?;
+    return Check.equalText("fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543", s.signature.view());
+}
+
+@test
+fn s3ListObjects() -> Result<void, TestFailure> {
+    let request = AwsRequest.create(Method.Get, "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J")!;
+    let s = s3Sign(request);
+    return Check.equalText("34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7", s.signature.view());
+}
+
+@test
+fn s3PresignedGet() -> Result<void, TestFailure> {
+    var request = AwsRequest.create(Method.Get, "https://examplebucket.s3.amazonaws.com/test.txt")!;
+    let credentials = Credentials.create(S3_KEY, S3_SECRET)!;
+    let options = SigningOptions.forS3("us-east-1")!;
+    let s = SigV4.presign(request, credentials, options, S3_TIME, 86400)!;
+    Check.equalText(
+        "GET\n/test.txt\nX-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host\nhost:examplebucket.s3.amazonaws.com\n\nhost\nUNSIGNED-PAYLOAD",
+        s.canonicalRequest.view(),
+    )?;
+    Check.equalText("aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404", s.signature.view())?;
+    for (p in s.added.view()) {
+        request.query.push(p.clone()!)!;
+    }
+    let url = request.url()!;
+    return Check.equalText(
+        "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404",
+        url.view(),
+    );
+}
+
+@test
+fn s3UnsignedPayload() -> Result<void, TestFailure> {
+    var request = AwsRequest.create(Method.Put, "https://examplebucket.s3.amazonaws.com/a%20b/c.txt")!;
+    request.body.extend("data".bytes())!;
+    let credentials = Credentials.create(S3_KEY, S3_SECRET)!;
+    var options = SigningOptions.forS3("us-east-1")!;
+    options.unsignedPayload = true;
+    let s = SigV4.sign(request, credentials, options, S3_TIME)!;
+    Check.equalText("UNSIGNED-PAYLOAD", added(s, "x-amz-content-sha256").view())?;
+    Check.isTrue(s.canonicalRequest.view().endsWith("\nUNSIGNED-PAYLOAD"), "the payload line")?;
+    return Check.isTrue(s.canonicalRequest.view().startsWith("PUT\n/a%20b/c.txt\n"), "not encoded twice");
+}
+
+@test
+fn doubleEncodedPathOutsideS3() -> Result<void, TestFailure> {
+    let p = SigV4.canonicalPath("/a%20b/../c//d/", false)!;
+    Check.equalText("/c/d/", p.view())?;
+    let q = SigV4.canonicalPath("/x%20y", false)!;
+    return Check.equalText("/x%2520y", q.view());
+}
+
+@test
+fn datesRoundTrip() -> Result<void, TestFailure> {
+    let d = amzDate(SUITE_TIME)!;
+    Check.equalText("20150830T123600Z", d.view())?;
+    let h = httpDate(S3_TIME)!;
+    Check.equalText("Fri, 24 May 2013 00:00:00 GMT", h.view())?;
+    Check.isTrue(parseHttpDate("Fri, 24 May 2013 00:00:00 GMT") == Some(S3_TIME), "HTTP date")?;
+    Check.isTrue(parseIsoDate("2015-08-30T12:36:00.000Z") == Some(SUITE_TIME), "ISO date")?;
+    Check.isTrue(parseIsoDate("2015-08-30T14:36:00+02:00") == Some(SUITE_TIME), "ISO date with an offset")?;
+    let early = amzDate(0)!;
+    Check.equalText("19700101T000000Z", early.view())?;
+    let leap = amzDate(951782400)!; // 2000-02-29
+    return Check.equalText("20000229T000000Z", leap.view());
+}

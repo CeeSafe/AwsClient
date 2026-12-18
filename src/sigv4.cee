@@ -1,0 +1,461 @@
+// AWS Signature Version 4: the canonical request, the string to sign, the signing key and the signature, for
+// signed header fields (`Authorization`) and for presigned URLs (`X-Amz-Signature` in the query).
+// https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html
+
+const ALGORITHM: StringView = "AWS4-HMAC-SHA256";
+
+/// What `x-amz-content-sha256` and the canonical request's last line say of an S3 request's body.
+public const UNSIGNED_PAYLOAD: StringView = "UNSIGNED-PAYLOAD";
+
+/// The SHA-256 of no bytes, in hexadecimal.
+public const EMPTY_SHA256: StringView = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// How a request is signed: for which region and service, and S3's differences.
+public struct SigningOptions {
+    /// The region in the credential scope: `us-east-1`; `auto` for Cloudflare R2.
+    public region: String;
+    /// The service's signing name: `sqs`, `s3`, `ses`, `iam`.
+    public service: String;
+    /// S3's rules: the path is encoded once and not normalized, and the body's hash goes in `x-amz-content-sha256`,
+    /// which is signed.
+    public s3: bool;
+    /// Sign `UNSIGNED-PAYLOAD` instead of the body's hash (S3 only; over HTTPS, TLS protects the body).
+    public unsignedPayload: bool;
+
+    /// Options for `service` in `region`, with the rules every service but S3 follows.
+    public fn create(region: StringView, service: StringView) -> Result<SigningOptions, AllocError> => Ok(
+        SigningOptions {
+            region: String.from(region)?,
+            service: String.from(service)?,
+            s3: false,
+            unsignedPayload: false,
+        },
+    );
+
+    /// Options for S3 in `region`.
+    public fn forS3(region: StringView) -> Result<SigningOptions, AllocError> => Ok(
+        SigningOptions { region: String.from(region)?, service: String.from("s3")?, s3: true, unsignedPayload: false },
+    );
+
+    /// A copy.
+    public fn clone(borrow this) -> Result<SigningOptions, AllocError> => Ok(
+        SigningOptions {
+            region: this.region.clone()?,
+            service: this.service.clone()?,
+            s3: this.s3,
+            unsignedPayload: this.unsignedPayload,
+        },
+    );
+}
+
+/// A signature and the steps to it, kept so that tests and logs can show them.
+public struct Signature {
+    /// The canonical request (step 1).
+    public canonicalRequest: String;
+    /// The string to sign (step 3).
+    public stringToSign: String;
+    /// `host;x-amz-date`: the signed fields' names, lowercase, sorted, joined with `;`.
+    public signedHeaders: String;
+    /// `20150830/us-east-1/iam/aws4_request`.
+    public scope: String;
+    /// `20150830T123600Z`.
+    public amzDate: String;
+    /// The payload's hash as signed: the body's SHA-256 in hexadecimal, or `UNSIGNED-PAYLOAD`.
+    public payloadHash: String;
+    /// The signature, 64 hexadecimal digits.
+    public signature: String;
+    /// What the request needs added to carry the signature: for a signature in header fields, `X-Amz-Date`,
+    /// `X-Amz-Security-Token` (with a session token), `x-amz-content-sha256` (S3) and `Authorization`; for a presigned
+    /// URL, the query parameters `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`,
+    /// `X-Amz-SignedHeaders`, `X-Amz-Security-Token` and `X-Amz-Signature`.
+    public added: Vector<Pair>;
+}
+
+/// Fields that are never signed: the transport may change or add them on the way (RFC 9110's hop-by-hop fields, the
+/// length the client writes) and AWS's SDKs leave them out.
+fn isUnsignedField(name: StringView) -> bool => match (name) {
+    "authorization" => true,
+    "user-agent" => true,
+    "x-amzn-trace-id" => true,
+    "expect" => true,
+    "content-length" => true,
+    "transfer-encoding" => true,
+    "connection" => true,
+    _ => false,
+};
+
+/// SigV4's steps, each one public so that tests can check them against AWS's examples.
+public struct SigV4 {
+    /// The signing key: `HMAC(HMAC(HMAC(HMAC("AWS4" + secret, date), region), service), "aws4_request")`, where
+    /// `date` is `YYYYMMDD`.
+    public fn signingKey(
+        secret: StringView,
+        date: StringView,
+        region: StringView,
+        service: StringView,
+    ) -> Result<[u8; 32], AllocError> {
+        var seed = Vector<u8>.withCapacity(secret.length + 4)?;
+        seed.extend("AWS4".bytes())?;
+        seed.extend(secret.bytes())?;
+        let kDate = hmac(seed.view(), date.bytes());
+        // The seed holds the secret: wipe it before it goes.
+        seed.viewMut().fill(0);
+        let kRegion = hmac(kDate[..], region.bytes());
+        let kService = hmac(kRegion[..], service.bytes());
+        return Ok(hmac(kService[..], "aws4_request".bytes()));
+    }
+
+    /// The canonical URI of `path` (already URI-encoded): for S3, `path` itself; for other services, the path with
+    /// `.` and `..` segments and empty segments removed, then encoded once more (so `%20` becomes `%2520`).
+    public fn canonicalPath(path: StringView, s3: bool) -> Result<String, AllocError> {
+        if (path.length == 0) {
+            return String.from("/");
+        }
+        if (s3) {
+            return String.from(path);
+        }
+        var segments = Vector<StringView>.create();
+        for (segment in path.split("/")) {
+            if (segment.length == 0 || segment == ".") {
+                continue;
+            }
+            if (segment == "..") {
+                let _ = segments.pop();
+                continue;
+            }
+            segments.push(segment)?;
+        }
+        var out = String.create();
+        for (s in segments.view()) {
+            out.append("/")?;
+            uriEncode(mut out, s.bytes(), false)?;
+        }
+        if (segments.length == 0 || path.endsWith("/")) {
+            out.append("/")?;
+        }
+        return Ok(out);
+    }
+
+    /// The canonical query string: each parameter's name and value URI-encoded, sorted by name and then by value,
+    /// joined with `&`; a parameter without a value is `name=`.
+    public fn canonicalQuery(query: Slice<Pair>) -> Result<String, AllocError> {
+        var encoded = Vector<Pair>.withCapacity(query.length)?;
+        for (p in query) {
+            encoded.push(Pair { name: uriEncoded(p.name.view(), false)?, value: uriEncoded(p.value.view(), false)? })?;
+        }
+        encoded.sortStableBy((a, b) => {
+            let byName = compareBytes(a.name.bytes(), b.name.bytes());
+            return if (byName != 0) byName else compareBytes(a.value.bytes(), b.value.bytes());
+        });
+        var out = String.create();
+        for (i in 0..encoded.length) {
+            if (i > 0) {
+                out.append("&")?;
+            }
+            out.append(encoded[i].name.view())?;
+            out.append("=")?;
+            out.append(encoded[i].value.view())?;
+        }
+        return Ok(out);
+    }
+
+    /// The canonical header block (`name:value\n` for each field, names lowercase and sorted, values trimmed with
+    /// runs of spaces made one, repeated fields joined with `,`) and the signed headers' list, for `host` and
+    /// `fields`. Fields the transport may change (`User-Agent`, `Content-Length`, …) are left out.
+    public fn canonicalHeaders(
+        host: StringView,
+        fields: Slice<Pair>,
+        canonical: borrow mut String,
+        signed: borrow mut String,
+    ) -> Result<void, AllocError> {
+        var all = Vector<Pair>.withCapacity(fields.length + 1)?;
+        var hasHost = false;
+        for (f in fields) {
+            let name = lowercase(f.name.view().trim())?;
+            if (isUnsignedField(name.view())) {
+                continue;
+            }
+            if (name.view() == "host") {
+                hasHost = true;
+            }
+            all.push(Pair { name: name, value: collapseSpaces(f.value.view())? })?;
+        }
+        if (!hasHost) {
+            all.push(Pair { name: String.from("host")?, value: String.from(host)? })?;
+        }
+        all.sortStableBy((a, b) => compareBytes(a.name.bytes(), b.name.bytes()));
+        var i: usize = 0;
+        while (i < all.length) {
+            if (i > 0) {
+                signed.append(";")?;
+            }
+            canonical.append(all[i].name.view())?;
+            canonical.append(":")?;
+            canonical.append(all[i].value.view())?;
+            var j = i + 1;
+            while (j < all.length && all[j].name.view() == all[i].name.view()) {
+                canonical.append(",")?;
+                canonical.append(all[j].value.view())?;
+                j += 1;
+            }
+            canonical.append("\n")?;
+            signed.append(all[i].name.view())?;
+            i = j;
+        }
+        return Ok();
+    }
+
+    /// The canonical request: method, canonical URI, canonical query, canonical headers, signed headers' list and
+    /// payload hash, one to a line.
+    public fn canonicalRequest(
+        method: StringView,
+        canonicalPath: StringView,
+        canonicalQuery: StringView,
+        canonicalHeaders: StringView,
+        signedHeaders: StringView,
+        payloadHash: StringView,
+    ) -> Result<String, AllocError> {
+        var out = String.create();
+        out.append(method)?;
+        out.append("\n")?;
+        out.append(canonicalPath)?;
+        out.append("\n")?;
+        out.append(canonicalQuery)?;
+        out.append("\n")?;
+        out.append(canonicalHeaders)?;
+        out.append("\n")?;
+        out.append(signedHeaders)?;
+        out.append("\n")?;
+        out.append(payloadHash)?;
+        return Ok(out);
+    }
+
+    /// The string to sign: the algorithm, the time stamp, the scope and the canonical request's SHA-256, one to a line.
+    public fn stringToSign(
+        amzDate: StringView,
+        scope: StringView,
+        canonicalRequest: StringView,
+    ) -> Result<String, AllocError> {
+        var out = String.create();
+        out.append(ALGORITHM)?;
+        out.append("\n")?;
+        out.append(amzDate)?;
+        out.append("\n")?;
+        out.append(scope)?;
+        out.append("\n")?;
+        let hash = sha256Hex(canonicalRequest.bytes())?;
+        out.append(hash.view())?;
+        return Ok(out);
+    }
+
+    /// The signature of `stringToSign` with `key`, in hexadecimal.
+    public fn signatureOf(key: Slice<u8>, stringToSign: StringView) -> Result<String, AllocError> {
+        let mac = hmac(key, stringToSign.bytes());
+        return hexOf(mac[..]);
+    }
+
+    /// Signs `request` in header fields at `seconds` since 1970: the signature and the fields to add
+    /// (`X-Amz-Date`, `X-Amz-Security-Token` with a session token, `x-amz-content-sha256` for S3, and
+    /// `Authorization`). Every field of `request` is signed but those the transport may change.
+    public fn sign(
+        request: borrow AwsRequest,
+        credentials: borrow Credentials,
+        options: borrow SigningOptions,
+        seconds: i64,
+    ) -> Result<Signature, AllocError> {
+        let date = amzDate(seconds)?;
+        let payload = if (options.s3 && options.unsignedPayload) String.from(UNSIGNED_PAYLOAD)?
+            else sha256Hex(request.body.view())?;
+        var fields = Pairs.cloneAll(request.headers.view())?;
+        if (Pairs.find(fields.view(), "x-amz-date").isNull()) {
+            fields.push(Pair.of("X-Amz-Date", date.view())?)?;
+        }
+        match (credentials.token()) {
+            Some(t) => {
+                if (Pairs.find(fields.view(), "x-amz-security-token").isNull()) {
+                    fields.push(Pair.of("X-Amz-Security-Token", t)?)?;
+                }
+            }
+            null => {}
+        }
+        if (options.s3 && Pairs.find(fields.view(), "x-amz-content-sha256").isNull()) {
+            fields.push(Pair.of("x-amz-content-sha256", payload.view())?)?;
+        }
+        var signature = SigV4.compute(
+            request,
+            credentials,
+            options,
+            date,
+            payload,
+            fields.view(),
+            request.query.view(),
+        )?;
+        // The fields the request needs that it did not have.
+        for (f in fields.view()) {
+            if (Pairs.find(request.headers.view(), f.name.view()).isNull()) {
+                signature.added.push(f.clone()?)?;
+            }
+        }
+        var authorization = String.create();
+        authorization.append(ALGORITHM)?;
+        authorization.append(" Credential=")?;
+        authorization.append(credentials.accessKeyId.view())?;
+        authorization.append("/")?;
+        authorization.append(signature.scope.view())?;
+        authorization.append(", SignedHeaders=")?;
+        authorization.append(signature.signedHeaders.view())?;
+        authorization.append(", Signature=")?;
+        authorization.append(signature.signature.view())?;
+        signature.added.push(Pair { name: String.from("Authorization")?, value: authorization })?;
+        return Ok(signature);
+    }
+
+    /// Presigns `request` at `seconds` since 1970 for `expires` seconds (at most 604800, 7 days): the signature and
+    /// the query parameters that carry it, in the order they go in the URL. The request's own fields are signed too
+    /// (a presigned `PUT` with `Content-Type` needs the same field when it is used). S3's payload is
+    /// `UNSIGNED-PAYLOAD`; another service's is the body's hash.
+    public fn presign(
+        request: borrow AwsRequest,
+        credentials: borrow Credentials,
+        options: borrow SigningOptions,
+        seconds: i64,
+        expires: u32,
+    ) -> Result<Signature, AllocError> {
+        let date = amzDate(seconds)?;
+        let payload = if (options.s3) String.from(UNSIGNED_PAYLOAD)? else sha256Hex(request.body.view())?;
+        var scope = String.create();
+        SigV4.appendScope(mut scope, date.view(), options)?;
+        var credential = String.create();
+        credential.append(credentials.accessKeyId.view())?;
+        credential.append("/")?;
+        credential.append(scope.view())?;
+        // The signed headers' list goes in the query, so work it out first.
+        var canonicalFields = String.create();
+        var signed = String.create();
+        SigV4.canonicalHeaders(request.host.view(), request.headers.view(), mut canonicalFields, mut signed)?;
+        var added = Vector<Pair>.create();
+        added.push(Pair.of("X-Amz-Algorithm", ALGORITHM)?)?;
+        added.push(Pair.of("X-Amz-Credential", credential.view())?)?;
+        added.push(Pair.of("X-Amz-Date", date.view())?)?;
+        var expiry = String.create();
+        expiry.appendNumber(expires)?;
+        added.push(Pair.of("X-Amz-Expires", expiry.view())?)?;
+        added.push(Pair.of("X-Amz-SignedHeaders", signed.view())?)?;
+        match (credentials.token()) {
+            Some(t) => { added.push(Pair.of("X-Amz-Security-Token", t)?)?; }
+            null => {}
+        }
+        var query = Pairs.cloneAll(request.query.view())?;
+        for (a in added.view()) {
+            query.push(a.clone()?)?;
+        }
+        var signature = SigV4.compute(
+            request,
+            credentials,
+            options,
+            date,
+            payload,
+            request.headers.view(),
+            query.view(),
+        )?;
+        signature.added = added;
+        signature.added.push(Pair.of("X-Amz-Signature", signature.signature.view())?)?;
+        return Ok(signature);
+    }
+
+    fn appendScope(
+        out: borrow mut String,
+        date: StringView,
+        options: borrow SigningOptions,
+    ) -> Result<void, AllocError> {
+        out.append(date[0..8])?;
+        out.append("/")?;
+        out.append(options.region.view())?;
+        out.append("/")?;
+        out.append(options.service.view())?;
+        out.append("/aws4_request")?;
+        return Ok();
+    }
+
+    fn compute(
+        request: borrow AwsRequest,
+        credentials: borrow Credentials,
+        options: borrow SigningOptions,
+        date: String,
+        payload: String,
+        fields: Slice<Pair>,
+        query: Slice<Pair>,
+    ) -> Result<Signature, AllocError> {
+        let path = SigV4.canonicalPath(request.path.view(), options.s3)?;
+        let canonicalQuery = SigV4.canonicalQuery(query)?;
+        var canonicalFields = String.create();
+        var signed = String.create();
+        SigV4.canonicalHeaders(request.host.view(), fields, mut canonicalFields, mut signed)?;
+        let canonical = SigV4.canonicalRequest(
+            request.methodName(),
+            path.view(),
+            canonicalQuery.view(),
+            canonicalFields.view(),
+            signed.view(),
+            payload.view(),
+        )?;
+        var scope = String.create();
+        SigV4.appendScope(mut scope, date.view(), options)?;
+        let toSign = SigV4.stringToSign(date.view(), scope.view(), canonical.view())?;
+        var key = SigV4.signingKey(
+            credentials.secretAccessKey.view(),
+            date.view()[0..8],
+            options.region.view(),
+            options.service.view(),
+        )?;
+        let signature = SigV4.signatureOf(key[..], toSign.view())?;
+        key[..].fill(0);
+        return Ok(
+            Signature {
+                canonicalRequest: canonical,
+                stringToSign: toSign,
+                signedHeaders: signed,
+                scope: scope,
+                amzDate: date,
+                payloadHash: payload,
+                signature: signature,
+                added: Vector<Pair>.create(),
+            },
+        );
+    }
+}
+
+/// HMAC-SHA256 of `message` under `key`.
+fn hmac(key: Slice<u8>, message: Slice<u8>) -> [u8; 32] {
+    var mac = HmacSha256.create(key);
+    mac.update(message);
+    return mac.finish();
+}
+
+/// `value` trimmed, with each run of spaces made one.
+fn collapseSpaces(value: StringView) -> Result<String, AllocError> {
+    let trimmed = value.trim();
+    var out = String.withCapacity(trimmed.length)?;
+    var start: usize = 0;
+    var space = false;
+    let bytes = trimmed.bytes();
+    for (i in 0..bytes.length) {
+        let b = bytes[i];
+        let isSpace = b == ' ' || b == '\t';
+        if (isSpace && space) {
+            // Inside a run: skip.
+            start = i + 1;
+            continue;
+        }
+        if (isSpace) {
+            out.append(trimmed[start..i])?;
+            out.append(" ")?;
+            start = i + 1;
+            space = true;
+            continue;
+        }
+        space = false;
+    }
+    out.append(trimmed[start..trimmed.length])?;
+    return Ok(out);
+}
