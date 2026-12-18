@@ -1,0 +1,320 @@
+// Sending a signed request to AWS over httpclient, with retries, and turning an error answer into a
+// `ServiceError` by the service's protocol: AWS JSON 1.0 (SQS), REST JSON (SES v2) or REST XML (S3).
+import httpclient.Client;
+import httpclient.ClientOptions;
+import httpclient.Request;
+import ceetls_web.TlsConfig;
+import httpclient.Method;
+import json;
+
+/// How a service writes its error answers.
+enum Protocol {
+    /// AWS JSON 1.0: `{"__type": "com.amazonaws.sqs#QueueDoesNotExist", "message": "…"}`.
+    AwsJson,
+    /// REST JSON: the code in `x-amzn-ErrorType` (or the body's `__type` or `code`), the body's `message`.
+    RestJson,
+    /// REST XML: `<Error><Code>NoSuchKey</Code><Message>…</Message><RequestId>…</RequestId></Error>`.
+    RestXml,
+}
+
+/// TLS settings that trust the system's certificates. Reading them blocks the thread: from async code, call it
+/// through `Async.blocking`, as `SqsClient.connect` and the other clients' `connect` do.
+public fn systemTls() -> Result<TlsConfig, AwsError> {
+    var tls = TlsConfig.client().mapErr((e) => AwsError.config("couldn't set up TLS"))?;
+    tls.trustSystem().mapErr((e) => AwsError.config("couldn't read the system's trusted certificates"))?;
+    return Ok(tls);
+}
+
+/// The TLS a client of `config` needs to reach `service`: null for an `http://` endpoint; for an `https://` one,
+/// `given`, else the system's certificates, read now (which blocks the thread).
+fn tlsFor(
+    config: borrow AwsConfig,
+    service: StringView,
+    prefix: StringView,
+    given: TlsConfig?,
+) -> Result<TlsConfig?, AwsError> {
+    let endpoint = config.endpointFor(service, prefix)?;
+    if (!endpoint.view().startsWith("https://")) {
+        return Ok(null);
+    }
+    return match (given) {
+        Some(t) => Ok(Some(t)),
+        null => Ok(Some(systemTls()?)),
+    };
+}
+
+/// Whether a client of `config` for `service` needs TLS settings to be made: its endpoint is `https://`.
+fn needsTls(config: borrow AwsConfig, service: StringView, prefix: StringView) -> Result<bool, AllocError> {
+    let endpoint = config.endpointFor(service, prefix)?;
+    return Ok(endpoint.view().startsWith("https://"));
+}
+
+/// One service's connection to AWS: the HTTP client, the credentials and how to sign, retry and read errors.
+struct AwsHttp {
+    client: Client;
+    credentials: Credentials;
+    signing: SigningOptions;
+    retry: RetryConfig;
+    protocol: Protocol;
+    /// The service's endpoint, without a trailing `/`.
+    endpoint: String;
+}
+
+impl AwsHttp {
+    fn create(
+        config: borrow AwsConfig,
+        service: StringView,
+        prefix: StringView,
+        signingName: StringView,
+        protocol: Protocol,
+        tls: TlsConfig?,
+    ) -> Result<AwsHttp, AwsError> {
+        let endpoint = config.endpointFor(service, prefix)?;
+        var options = ClientOptions.defaults();
+        options.connectMs = config.connectTimeoutMs;
+        options.handshakeMs = config.connectTimeoutMs;
+        options.responseMs = config.timeoutMs;
+        options.maxRedirects = 0;
+        let client = match (tls) {
+            Some(t) => Client.withTls(options, t),
+            null => {
+                if (endpoint.view().startsWith("https://")) {
+                    return Err(AwsError.config("an https:// endpoint needs TLS settings"));
+                }
+                Client.create(options)
+            },
+        };
+        var signing = SigningOptions.create(config.region.view(), signingName)?;
+        signing.s3 = service == "s3";
+        return Ok(
+            AwsHttp {
+                client: client,
+                credentials: config.credentials.clone()?,
+                signing: signing,
+                retry: config.retry,
+                protocol: protocol,
+                endpoint: endpoint,
+            },
+        );
+    }
+
+    /// Signs and sends `request`, again after a retryable failure (see `RetryConfig`), and gives the answer when its
+    /// status is 2xx; otherwise AWS's error. With `errorIn200`, a 200 answer whose XML body is an `<Error>` is that
+    /// error (S3's `CopyObject` and `CompleteMultipartUpload` answer so).
+    async fn send(borrow this, request: borrow AwsRequest, errorIn200: bool) -> Result<AwsResponse, AwsError> {
+        var attempt: u32 = 1;
+        loop {
+            let error = match (await this.attempt(request, errorIn200)) {
+                Ok(r) => { return Ok(r); }
+                Err(e) => e,
+            };
+            if (!error.isRetryable() || attempt >= this.retry.maxAttempts) {
+                return Err(error);
+            }
+            let ceiling = this.retry.ceiling(attempt);
+            let wait = if (ceiling == 0) 0u64 else Random.below(ceiling + 1).ok() ?? ceiling;
+            await Timer.sleep(wait)?;
+            attempt += 1;
+        }
+    }
+
+    async fn attempt(borrow this, request: borrow AwsRequest, errorIn200: bool) -> Result<AwsResponse, AwsError> {
+        let signature = SigV4.sign(request, this.credentials, this.signing, Clock.now().seconds)?;
+        let url = request.url()?;
+        var http = Request.create(request.method, url.view())?;
+        for (h in request.headers.view()) {
+            http.header(h.name.view(), h.value.view().trim())?;
+        }
+        for (h in signature.added.view()) {
+            http.header(h.name.view(), h.value.view())?;
+        }
+        var answer = AwsResponse { status: 0, headers: Vector<Pair>.create(), body: Vector<u8>.create() };
+        {
+            let response = await this.client.send(borrow http, request.body.view())?;
+            answer.status = response.status();
+            for (i in 0..response.headerCount()) {
+                let name = StringView.fromUtf8(response.name(i)) ?? { continue; };
+                let value = StringView.fromUtf8(response.value(i)) ?? { continue; };
+                answer.headers.push(Pair.of(name, value)?)?;
+            }
+            answer.body.extend(response.body())?;
+        }
+        if (answer.status >= 200 && answer.status < 300) {
+            if (errorIn200 && startsWithError(answer.body.view())) {
+                return Err(AwsError.Service(serviceError(this.protocol, answer)?));
+            }
+            return Ok(answer);
+        }
+        return Err(AwsError.Service(serviceError(this.protocol, answer)?));
+    }
+
+    /// A request to the endpoint with `path` (already encoded) appended.
+    fn request(borrow this, method: Method, path: StringView) -> Result<AwsRequest, AwsError> {
+        var url = String.create();
+        url.append(this.endpoint.view())?;
+        url.append(path)?;
+        return AwsRequest.create(method, url.view());
+    }
+}
+
+/// Whether an XML body's root element is `Error`.
+fn startsWithError(body: Slice<u8>) -> bool {
+    var i: usize = 0;
+    loop {
+        while (i < body.length && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n')) {
+            i += 1;
+        }
+        if (i + 1 < body.length && body[i] == '<' && body[i + 1] == '?') {
+            // The XML declaration.
+            while (i < body.length && body[i] != '>') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let tag = "<Error>".bytes();
+    if (i + tag.length > body.length) {
+        return false;
+    }
+    return body[i..i + tag.length] == tag;
+}
+
+/// The code without a namespace before `#` or details after `:`: `com.amazonaws.sqs#QueueDoesNotExist` and
+/// `MessageRejected:http://internal.amazon.com/coral/…` become `QueueDoesNotExist` and `MessageRejected`.
+fn plainCode(code: StringView) -> StringView {
+    var c = code.trim();
+    match (c.lastIndexOf("#")) {
+        Some(i) => { c = c[i + 1..c.length]; }
+        null => {}
+    }
+    match (c.indexOf(":")) {
+        Some(i) => { c = c[0..i]; }
+        null => {}
+    }
+    return c;
+}
+
+/// A code made from an answer's status, for answers with no body (S3's `HEAD`).
+fn statusCode(status: u16) -> Result<String, AllocError> {
+    let known: StringView = match (status) {
+        304 => "NotModified",
+        400 => "BadRequest",
+        403 => "Forbidden",
+        404 => "NotFound",
+        412 => "PreconditionFailed",
+        429 => "TooManyRequests",
+        500 => "InternalError",
+        503 => "ServiceUnavailable",
+        _ => "",
+    };
+    if (known.length > 0) {
+        return String.from(known);
+    }
+    var code = String.create();
+    code.append("Http")?;
+    code.appendNumber(status)?;
+    return Ok(code);
+}
+
+fn jsonText<region r>(value: borrow(r) JsonValue, a: StringView, b: StringView) -> StringView<r>? {
+    match (value.get(a)) {
+        Some(v) => {
+            match (v.asStr()) {
+                Some(s) => { return Some(s); }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return match (value.get(b)) {
+        Some(v) => v.asStr(),
+        null => null,
+    };
+}
+
+/// AWS's error in `response`, read as `protocol` writes it.
+fn serviceError(protocol: Protocol, response: borrow AwsResponse) -> Result<ServiceError, AllocError> {
+    var error = ServiceError {
+        status: response.status,
+        code: String.create(),
+        message: String.create(),
+        requestId: String.create(),
+        queryCode: String.create(),
+    };
+    let id = response.header("x-amzn-RequestId") ?? response.header("x-amz-request-id") ?? "";
+    error.requestId.append(id)?;
+    match (protocol) {
+        Protocol.RestXml => {
+            if (response.body.length > 0) {
+                match (Xml.parse(response.body.view())) {
+                    Ok(root) => {
+                        // S3 writes `<Error>`; the query protocol `<ErrorResponse><Error>…</Error></ErrorResponse>`.
+                        let e = if (root.name.view() == "Error") Some(borrow root) else root.child("Error");
+                        match (e) {
+                            Some(el) => {
+                                error.code.append(el.textOf("Code").trim())?;
+                                error.message.append(el.textOf("Message").trim())?;
+                                if (error.requestId.length == 0) {
+                                    error.requestId.append(el.textOf("RequestId").trim())?;
+                                }
+                            }
+                            null => {}
+                        }
+                        if (error.requestId.length == 0) {
+                            error.requestId.append(root.textOf("RequestId").trim())?;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        _ => {
+            match (response.header("x-amzn-ErrorType")) {
+                Some(t) => { error.code.append(plainCode(t))?; }
+                null => {}
+            }
+            match (Json.parse(response.body.view())) {
+                Ok(v) => {
+                    if (error.code.length == 0) {
+                        match (jsonText(v, "__type", "code") ?? jsonText(v, "Code", "type")) {
+                            Some(t) => { error.code.append(plainCode(t))?; }
+                            null => {}
+                        }
+                    }
+                    match (jsonText(v, "message", "Message")) {
+                        Some(m) => { error.message.append(m)?; }
+                        null => {}
+                    }
+                }
+                Err(_) => {}
+            }
+            match (response.header("x-amzn-query-error")) {
+                Some(q) => {
+                    let code = match (q.indexOf(";")) {
+                        Some(i) => q[0..i],
+                        null => q,
+                    };
+                    error.queryCode.append(code.trim())?;
+                }
+                null => {}
+            }
+        }
+    }
+    if (error.code.length == 0) {
+        error.code = statusCode(response.status)?;
+    }
+    if (error.message.length == 0 && response.body.length > 0 && response.body.length <= 512) {
+        // An answer from something in front of AWS (a proxy, a load balancer) may be plain text.
+        match (StringView.fromUtf8(response.body.view())) {
+            Some(t) => {
+                if (!t.trim().startsWith("<") && !t.trim().startsWith("{")) {
+                    error.message.append(t.trim())?;
+                }
+            }
+            null => {}
+        }
+    }
+    return Ok(error);
+}

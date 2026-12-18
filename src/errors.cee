@@ -35,6 +35,8 @@ public enum AwsError {
     Response(String),
     /// A request's parameters are out of AWS's bounds (a batch of more than 10 messages, an expiry over 7 days).
     Invalid(String),
+    /// The task was cancelled, or a wait failed.
+    @from Async(AsyncError),
     @from OutOfMemory(AllocError),
 }
 
@@ -90,6 +92,7 @@ impl AwsError {
         AwsError.Credentials(t) => t.view(),
         AwsError.Response(t) => t.view(),
         AwsError.Invalid(t) => t.view(),
+        AwsError.Async(_) => "cancelled",
         AwsError.OutOfMemory(_) => "out of memory",
     };
 

@@ -1,0 +1,339 @@
+// A small XML reader and writer, enough for S3's answers and error bodies and the bodies of `DeleteObjects` and
+// `CompleteMultipartUpload`: elements, text, the five predefined entities and character references, CDATA,
+// comments and processing instructions (skipped), attributes (read and dropped) and namespace prefixes (dropped).
+// No DTD: a `<!DOCTYPE` is refused, so no entity can be declared or expanded.
+
+const MAX_DEPTH: usize = 64;
+
+/// Why a document could not be read.
+public enum XmlError {
+    /// The bytes are not well-formed XML as this reader knows it: a tag left open, an end tag that does not match,
+    /// an unknown entity, text outside the root.
+    Malformed,
+    /// Elements nested deeper than 64.
+    TooDeep,
+    /// A `<!DOCTYPE` declaration, which this reader refuses.
+    Doctype,
+    @from OutOfMemory(AllocError),
+}
+
+/// An element: its local name (without a namespace prefix), its text (the text directly inside it, with entities
+/// decoded) and its child elements in order.
+public struct XmlElement {
+    public name: String;
+    public text: String;
+    public children: Vector<XmlElement>;
+
+    fn named(name: StringView) -> Result<XmlElement, AllocError> =>
+        Ok(XmlElement { name: String.from(name)?, text: String.create(), children: Vector<XmlElement>.create() });
+
+    /// The first child named `name`, or null.
+    public fn child(borrow this, name: StringView) -> borrow(this) XmlElement? {
+        for (i in 0..this.children.length) {
+            if (this.children[i].name.view() == name) {
+                return Some(borrow this.children[i]);
+            }
+        }
+        return null;
+    }
+
+    /// The text of the first child named `name`, or null when there is none.
+    public fn childText(borrow this, name: StringView) -> StringView? {
+        for (i in 0..this.children.length) {
+            if (this.children[i].name.view() == name) {
+                return Some(this.children[i].text.view());
+            }
+        }
+        return null;
+    }
+
+    /// The text of the first child named `name`, or `""`.
+    public fn textOf(borrow this, name: StringView) -> StringView => this.childText(name) ?? "";
+
+    /// The element's text without whitespace at its ends.
+    public fn trimmed(borrow this) -> StringView => this.text.view().trim();
+}
+
+/// Reading XML.
+public struct Xml {
+    /// The root element of `bytes`.
+    public fn parse(bytes: Slice<u8>) -> Result<XmlElement, XmlError> {
+        var stack = Vector<XmlElement>.create();
+        var root: XmlElement? = null;
+        var i: usize = 0;
+        let n = bytes.length;
+        // A byte order mark.
+        if (n >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+            i = 3;
+        }
+        while (i < n) {
+            let b = bytes[i];
+            if (b != '<') {
+                // Text up to the next tag.
+                var end = i;
+                while (end < n && bytes[end] != '<') {
+                    end += 1;
+                }
+                let raw = bytes[i..end];
+                if (stack.length == 0) {
+                    if (!isBlank(raw)) {
+                        return Err(XmlError.Malformed);
+                    }
+                } else {
+                    let at = stack.length - 1;
+                    decodeText(raw, mut stack[at].text)?;
+                }
+                i = end;
+                continue;
+            }
+            if (startsWith(bytes, i, "<?")) {
+                i = find(bytes, i + 2, "?>") ?? { return Err(XmlError.Malformed); };
+                i += 2;
+                continue;
+            }
+            if (startsWith(bytes, i, "<!--")) {
+                i = find(bytes, i + 4, "-->") ?? { return Err(XmlError.Malformed); };
+                i += 3;
+                continue;
+            }
+            if (startsWith(bytes, i, "<![CDATA[")) {
+                let end = find(bytes, i + 9, "]]>") ?? { return Err(XmlError.Malformed); };
+                if (stack.length == 0) {
+                    return Err(XmlError.Malformed);
+                }
+                let at = stack.length - 1;
+                let text = StringView.fromUtf8(bytes[i + 9..end]) ?? { return Err(XmlError.Malformed); };
+                stack[at].text.append(text)?;
+                i = end + 3;
+                continue;
+            }
+            if (startsWith(bytes, i, "<!")) {
+                return Err(XmlError.Doctype);
+            }
+            if (startsWith(bytes, i, "</")) {
+                var end = i + 2;
+                while (end < n && bytes[end] != '>') {
+                    end += 1;
+                }
+                if (end >= n) {
+                    return Err(XmlError.Malformed);
+                }
+                let name = localName(trimBytes(bytes[i + 2..end])) ?? { return Err(XmlError.Malformed); };
+                let closed = stack.pop() ?? { return Err(XmlError.Malformed); };
+                if (closed.name.view() != name) {
+                    return Err(XmlError.Malformed);
+                }
+                if (stack.length == 0) {
+                    if (root.isSome()) {
+                        return Err(XmlError.Malformed);
+                    }
+                    root = Some(closed);
+                } else {
+                    let at = stack.length - 1;
+                    stack[at].children.push(closed)?;
+                }
+                i = end + 1;
+                continue;
+            }
+            // A start tag: its name, attributes, and `/>` or `>`.
+            var at = i + 1;
+            let nameStart = at;
+            while (at < n && !isSpace(bytes[at]) && bytes[at] != '>' && bytes[at] != '/') {
+                at += 1;
+            }
+            let name = localName(bytes[nameStart..at]) ?? { return Err(XmlError.Malformed); };
+            var selfClosing = false;
+            loop {
+                if (at >= n) {
+                    return Err(XmlError.Malformed);
+                }
+                let c = bytes[at];
+                if (c == '"' || c == '\'') {
+                    let close = indexOfByte(bytes, at + 1, c) ?? { return Err(XmlError.Malformed); };
+                    at = close + 1;
+                    continue;
+                }
+                if (c == '>') {
+                    at += 1;
+                    break;
+                }
+                if (c == '/' && at + 1 < n && bytes[at + 1] == '>') {
+                    selfClosing = true;
+                    at += 2;
+                    break;
+                }
+                at += 1;
+            }
+            if (stack.length == 0 && root.isSome()) {
+                return Err(XmlError.Malformed);
+            }
+            if (stack.length >= MAX_DEPTH) {
+                return Err(XmlError.TooDeep);
+            }
+            let element = XmlElement.named(name)?;
+            if (selfClosing) {
+                if (stack.length == 0) {
+                    root = Some(element);
+                } else {
+                    let top = stack.length - 1;
+                    stack[top].children.push(element)?;
+                }
+            } else {
+                stack.push(element)?;
+            }
+            i = at;
+        }
+        if (stack.length > 0) {
+            return Err(XmlError.Malformed);
+        }
+        return match (root) {
+            Some(r) => Ok(r),
+            null => Err(XmlError.Malformed),
+        };
+    }
+
+    /// Appends `text` with `&`, `<`, `>`, `"` and `'` escaped, for an element's text or an attribute's value.
+    public fn appendEscaped(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+        let bytes = text.bytes();
+        var start: usize = 0;
+        for (i in 0..bytes.length) {
+            let escape: StringView = match (bytes[i]) {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' => "&quot;",
+                '\'' => "&apos;",
+                '\r' => "&#13;",
+                _ => "",
+            };
+            if (escape.length == 0) {
+                continue;
+            }
+            out.append(text[start..i])?;
+            out.append(escape)?;
+            start = i + 1;
+        }
+        out.append(text[start..text.length])?;
+        return Ok();
+    }
+
+    /// Appends `<name>text</name>`, the text escaped.
+    public fn appendElement(out: borrow mut String, name: StringView, text: StringView) -> Result<void, AllocError> {
+        out.append("<")?;
+        out.append(name)?;
+        out.append(">")?;
+        Xml.appendEscaped(out, text)?;
+        out.append("</")?;
+        out.append(name)?;
+        out.append(">")?;
+        return Ok();
+    }
+}
+
+fn isSpace(b: u8) -> bool => b == ' ' || b == '\t' || b == '\r' || b == '\n';
+
+fn isBlank(bytes: Slice<u8>) -> bool {
+    for (b in bytes) {
+        if (!isSpace(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn trimBytes(bytes: Slice<u8>) -> Slice<u8> {
+    var start: usize = 0;
+    var end = bytes.length;
+    while (start < end && isSpace(bytes[start])) {
+        start += 1;
+    }
+    while (end > start && isSpace(bytes[end - 1])) {
+        end -= 1;
+    }
+    return bytes[start..end];
+}
+
+fn startsWith(bytes: Slice<u8>, at: usize, prefix: StringView) -> bool {
+    let p = prefix.bytes();
+    if (at + p.length > bytes.length) {
+        return false;
+    }
+    for (k in 0..p.length) {
+        if (bytes[at + k] != p[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn find(bytes: Slice<u8>, from: usize, needle: StringView) -> usize? {
+    var i = from;
+    while (i < bytes.length) {
+        if (startsWith(bytes, i, needle)) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn indexOfByte(bytes: Slice<u8>, from: usize, b: u8) -> usize? {
+    for (i in from..bytes.length) {
+        if (bytes[i] == b) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// The name without its namespace prefix (`s3:Key` is `Key`), or null when it is empty or not UTF-8.
+fn localName(raw: Slice<u8>) -> StringView? {
+    let name = StringView.fromUtf8(raw) ?? { return null; };
+    if (name.length == 0) {
+        return null;
+    }
+    return match (name.lastIndexOf(":")) {
+        Some(i) => if (i + 1 < name.length) Some(name[i + 1..name.length]) else null,
+        null => Some(name),
+    };
+}
+
+/// Appends `raw` text with its entity and character references decoded.
+fn decodeText(raw: Slice<u8>, out: borrow mut String) -> Result<void, XmlError> {
+    var i: usize = 0;
+    var start: usize = 0;
+    while (i < raw.length) {
+        if (raw[i] != '&') {
+            i += 1;
+            continue;
+        }
+        let text = StringView.fromUtf8(raw[start..i]) ?? { return Err(XmlError.Malformed); };
+        out.append(text)?;
+        let semi = indexOfByte(raw, i + 1, ';') ?? { return Err(XmlError.Malformed); };
+        let entity = StringView.fromUtf8(raw[i + 1..semi]) ?? { return Err(XmlError.Malformed); };
+        match (entity) {
+            "amp" => { out.append("&")?; }
+            "lt" => { out.append("<")?; }
+            "gt" => { out.append(">")?; }
+            "quot" => { out.append("\"")?; }
+            "apos" => { out.append("'")?; }
+            _ => {
+                var code: u32? = null;
+                if (entity.startsWith("#x") || entity.startsWith("#X")) {
+                    code = entity[2..entity.length].parseIntRadix<u32>(16);
+                } else if (entity.startsWith("#")) {
+                    code = entity[1..entity.length].parseInt<u32>();
+                }
+                let c = code ?? { return Err(XmlError.Malformed); };
+                if (!out.appendChar(c)?) {
+                    return Err(XmlError.Malformed);
+                }
+            }
+        }
+        i = semi + 1;
+        start = i;
+    }
+    let text = StringView.fromUtf8(raw[start..raw.length]) ?? { return Err(XmlError.Malformed); };
+    out.append(text)?;
+    return Ok();
+}

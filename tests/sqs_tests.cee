@@ -1,0 +1,387 @@
+// The SQS client end to end, against the fake AWS of fake_aws.cee: each test scripts the answers, runs the client,
+// then checks what the server received (target, JSON body, signature) and what the client made of the answers.
+import json;
+
+const QUEUE: StringView = "https://sqs.us-east-1.amazonaws.com/123456789012/jobs";
+
+fn sqsResponses(bodies: Slice<StringView>) -> Vector<FakeResponse> {
+    var out = Vector<FakeResponse>.create();
+    for (b in bodies) {
+        out.push(FakeResponse.json(200, b))!;
+    }
+    return out;
+}
+
+fn jsonOf(seen: borrow Seen) -> JsonValue => Json.parse(seen.body.view())!;
+
+fn text(value: borrow JsonValue, key: StringView) -> String => match (value.get(key)) {
+    Some(v) => String.from(v.asStr() ?? "<not text>")!,
+    null => String.from("<missing>")!,
+};
+
+fn number(value: borrow JsonValue, key: StringView) -> u64 => match (value.get(key)) {
+    Some(v) => v.asU64() ?? 999999,
+    null => 999999,
+};
+
+fn checkCall(seen: borrow Seen, operation: StringView) -> Result<void, TestFailure> {
+    Check.equalText("POST", seen.method.view())?;
+    Check.equalText("/", seen.path.view())?;
+    Check.equalText("application/x-amz-json-1.0", seen.header("Content-Type"))?;
+    var target = String.create();
+    target.append("AmazonSQS.")!;
+    target.append(operation)!;
+    Check.equalText(target.view(), seen.header("X-Amz-Target"))?;
+    return Check.equalText("", seen.signature.view());
+}
+
+async fn sendOne(config: borrow AwsConfig) -> Result<SqsSent, AwsError> {
+    let sqs = SqsClient.withTls(config, null)?;
+    var options = SqsSendOptions.none();
+    options.delaySeconds = Some(900);
+    options.setGroupId("group-1")?;
+    options.setDeduplicationId("dedup-1")?;
+    options.addAttribute("kind", "mail")?;
+    return await sqs.sendMessage(QUEUE, "{\"job\":\"App\\\\Jobs\\\\Send\"}", options);
+}
+
+@test
+fn sqsSendMessage() -> Result<void, TestFailure> {
+    let server = FakeAws.start(
+        sqsResponses(["{\"MessageId\":\"m-1\",\"MD5OfMessageBody\":\"0f\",\"SequenceNumber\":\"18\"}"][..]),
+        "sqs",
+        false,
+    );
+    let config = server.config();
+    let outcome = Async.run(sendOne(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    checkCall(seen[0], "SendMessage")?;
+    Check.equalText("true", seen[0].header("x-amzn-query-mode"))?;
+    let body = jsonOf(seen[0]);
+    Check.equalText(QUEUE, text(body, "QueueUrl").view())?;
+    Check.equalText("{\"job\":\"App\\\\Jobs\\\\Send\"}", text(body, "MessageBody").view())?;
+    Check.equalU64(900, number(body, "DelaySeconds"))?;
+    Check.equalText("group-1", text(body, "MessageGroupId").view())?;
+    Check.equalText("dedup-1", text(body, "MessageDeduplicationId").view())?;
+    let attribute = body.pointer("/MessageAttributes/kind/StringValue") ?? { return Check.fail("no attribute"); };
+    Check.equalText("mail", attribute.asStr() ?? "")?;
+    match (outcome) {
+        Ok(sent) => {
+            Check.equalText("m-1", sent.messageId.view())?;
+            Check.equalText("0f", sent.md5OfBody.view())?;
+            Check.equalText("18", sent.sequenceNumber.view())?;
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn sendTooLate(config: borrow AwsConfig) -> Result<SqsSent, AwsError> {
+    let sqs = SqsClient.withTls(config, null)?;
+    var options = SqsSendOptions.none();
+    options.delaySeconds = Some(901);
+    return await sqs.sendMessage(QUEUE, "x", options);
+}
+
+@test
+fn sqsDelayOverFifteenMinutesIsRefused() -> Result<void, TestFailure> {
+    let server = FakeAws.start(Vector<FakeResponse>.create(), "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(sendTooLate(config));
+    let seen = server.finish();
+    Check.equalU64(0, seen.length as u64)?;
+    match (outcome) {
+        Ok(_) => { return Check.fail("a delay over 900 s was sent"); }
+        Err(AwsError.Invalid(_)) => {}
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn receive(config: borrow AwsConfig) -> Result<Vector<SqsMessage>, AwsError> {
+    let sqs = SqsClient.withTls(config, null)?;
+    var options = SqsReceiveOptions.create();
+    options.visibilityTimeout = Some(60);
+    options.waitTimeSeconds = Some(20);
+    options.addSystemAttribute("ApproximateReceiveCount")?;
+    options.addMessageAttribute("All")?;
+    return await sqs.receiveMessage(QUEUE, options);
+}
+
+@test
+fn sqsReceiveMessage() -> Result<void, TestFailure> {
+    let answer = "{\"Messages\":[{\"MessageId\":\"m-7\",\"ReceiptHandle\":\"rh+/=7\",\"MD5OfBody\":\"ab\",\"Body\":\"payload\",\"Attributes\":{\"ApproximateReceiveCount\":\"3\"},\"MessageAttributes\":{\"kind\":{\"DataType\":\"String\",\"StringValue\":\"mail\"}}}]}";
+    let server = FakeAws.start(sqsResponses([answer][..]), "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(receive(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    checkCall(seen[0], "ReceiveMessage")?;
+    let body = jsonOf(seen[0]);
+    Check.equalU64(1, number(body, "MaxNumberOfMessages"))?;
+    Check.equalU64(60, number(body, "VisibilityTimeout"))?;
+    Check.equalU64(20, number(body, "WaitTimeSeconds"))?;
+    let names = body.get("MessageSystemAttributeNames") ?? { return Check.fail("no system attribute names"); };
+    let first = names.at(0) ?? { return Check.fail("empty names"); };
+    Check.equalText("ApproximateReceiveCount", first.asStr() ?? "")?;
+    let messages = match (outcome) {
+        Ok(m) => m,
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    };
+    Check.equalU64(1, messages.length as u64)?;
+    Check.equalText("m-7", messages[0].messageId.view())?;
+    Check.equalText("rh+/=7", messages[0].receiptHandle.view())?;
+    Check.equalText("payload", messages[0].body.view())?;
+    Check.isTrue(messages[0].receiveCount() == Some(3u32), "the receive count")?;
+    Check.equalText("mail", Pairs.find(messages[0].messageAttributes.view(), "kind") ?? "")?;
+    return Ok();
+}
+
+async fn receiveNone(config: borrow AwsConfig) -> Result<Vector<SqsMessage>, AwsError> {
+    let sqs = SqsClient.withTls(config, null)?;
+    return await sqs.receiveMessage(QUEUE, SqsReceiveOptions.create());
+}
+
+@test
+fn sqsReceiveFromAnEmptyQueue() -> Result<void, TestFailure> {
+    let server = FakeAws.start(sqsResponses(["{}"][..]), "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(receiveNone(config));
+    let seen = server.finish();
+    checkCall(seen[0], "ReceiveMessage")?;
+    match (outcome) {
+        Ok(m) => { Check.equalU64(0, m.length as u64)?; }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn deleteAndHide(config: borrow AwsConfig) -> Result<void, AwsError> {
+    let sqs = SqsClient.withTls(config, null)?;
+    await sqs.changeMessageVisibility(QUEUE, "rh-1", 43200)?;
+    await sqs.deleteMessage(QUEUE, "rh-1")?;
+    return Ok();
+}
+
+@test
+fn sqsChangeVisibilityAndDelete() -> Result<void, TestFailure> {
+    let server = FakeAws.start(sqsResponses(["{}", ""][..]), "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(deleteAndHide(config));
+    let seen = server.finish();
+    match (outcome) {
+        Ok() => {}
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    Check.equalU64(2, seen.length as u64)?;
+    checkCall(seen[0], "ChangeMessageVisibility")?;
+    let hide = jsonOf(seen[0]);
+    Check.equalText("rh-1", text(hide, "ReceiptHandle").view())?;
+    Check.equalU64(43200, number(hide, "VisibilityTimeout"))?;
+    checkCall(seen[1], "DeleteMessage")?;
+    let delete = jsonOf(seen[1]);
+    Check.equalText(QUEUE, text(delete, "QueueUrl").view())?;
+    return Check.equalText("rh-1", text(delete, "ReceiptHandle").view());
+}
+
+async fn sizesAndPurge(config: borrow AwsConfig) -> Result<SqsQueueAttributes, AwsError> {
+    let sqs = SqsClient.withTls(config, null)?;
+    let names = [
+        "ApproximateNumberOfMessages",
+        "ApproximateNumberOfMessagesDelayed",
+        "ApproximateNumberOfMessagesNotVisible",
+    ];
+    let attributes = await sqs.getQueueAttributes(QUEUE, names[..])?;
+    await sqs.purgeQueue(QUEUE)?;
+    return Ok(attributes);
+}
+
+@test
+fn sqsQueueAttributesAndPurge() -> Result<void, TestFailure> {
+    let answer = "{\"Attributes\":{\"ApproximateNumberOfMessages\":\"5\",\"ApproximateNumberOfMessagesDelayed\":\"2\",\"ApproximateNumberOfMessagesNotVisible\":\"1\"}}";
+    let server = FakeAws.start(sqsResponses([answer, "{}"][..]), "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(sizesAndPurge(config));
+    let seen = server.finish();
+    checkCall(seen[0], "GetQueueAttributes")?;
+    let body = jsonOf(seen[0]);
+    let names = body.get("AttributeNames") ?? { return Check.fail("no names"); };
+    Check.equalU64(3, names.length() as u64)?;
+    checkCall(seen[1], "PurgeQueue")?;
+    let attributes = match (outcome) {
+        Ok(a) => a,
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    };
+    Check.isTrue(attributes.count("ApproximateNumberOfMessages") == Some(5u64), "pending")?;
+    Check.isTrue(attributes.count("ApproximateNumberOfMessagesDelayed") == Some(2u64), "delayed")?;
+    return Check.isTrue(attributes.count("ApproximateNumberOfMessagesNotVisible") == Some(1u64), "reserved");
+}
+
+async fn queueUrl(config: borrow AwsConfig) -> Result<String, AwsError> {
+    let sqs = SqsClient.withTls(config, null)?;
+    return await sqs.getQueueUrl("emails.fifo");
+}
+
+@test
+fn sqsGetQueueUrl() -> Result<void, TestFailure> {
+    let answer = "{\"QueueUrl\":\"https://sqs.us-east-1.amazonaws.com/123456789012/emails.fifo\"}";
+    let server = FakeAws.start(sqsResponses([answer][..]), "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(queueUrl(config));
+    let seen = server.finish();
+    checkCall(seen[0], "GetQueueUrl")?;
+    Check.equalText("emails.fifo", text(jsonOf(seen[0]), "QueueName").view())?;
+    match (outcome) {
+        Ok(url) => { Check.equalText("https://sqs.us-east-1.amazonaws.com/123456789012/emails.fifo", url.view())?; }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn batch(config: borrow AwsConfig) -> Result<SqsBatchResult, AwsError> {
+    let sqs = SqsClient.withTls(config, null)?;
+    var entries = Vector<SqsBatchEntry>.create();
+    entries.push(SqsBatchEntry.create("0", "first")?)?;
+    var second = SqsBatchEntry.create("1", "second")?;
+    second.options.delaySeconds = Some(5);
+    entries.push(second)?;
+    return await sqs.sendMessageBatch(QUEUE, entries.view());
+}
+
+@test
+fn sqsSendMessageBatch() -> Result<void, TestFailure> {
+    let answer = "{\"Successful\":[{\"Id\":\"0\",\"MessageId\":\"m-0\",\"MD5OfMessageBody\":\"aa\"}],\"Failed\":[{\"Id\":\"1\",\"SenderFault\":true,\"Code\":\"InvalidParameterValue\",\"Message\":\"bad\"}]}";
+    let server = FakeAws.start(sqsResponses([answer][..]), "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(batch(config));
+    let seen = server.finish();
+    checkCall(seen[0], "SendMessageBatch")?;
+    let body = jsonOf(seen[0]);
+    let second = body.pointer("/Entries/1") ?? { return Check.fail("no second entry"); };
+    Check.equalText("1", text(second, "Id").view())?;
+    Check.equalText("second", text(second, "MessageBody").view())?;
+    Check.equalU64(5, number(second, "DelaySeconds"))?;
+    let result = match (outcome) {
+        Ok(r) => r,
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    };
+    Check.equalU64(1, result.successful.length as u64)?;
+    Check.equalText("m-0", result.successful[0].messageId.view())?;
+    Check.equalU64(1, result.failed.length as u64)?;
+    Check.equalText("InvalidParameterValue", result.failed[0].code.view())?;
+    return Check.isTrue(result.failed[0].senderFault, "the sender's fault");
+}
+
+@test
+fn sqsMissingQueue() -> Result<void, TestFailure> {
+    let answer = FakeResponse.json(
+        400,
+        "{\"__type\":\"com.amazonaws.sqs#QueueDoesNotExist\",\"message\":\"The specified queue does not exist.\"}",
+    ).with("x-amzn-query-error", "AWS.SimpleQueueService.NonExistentQueue;Sender");
+    var responses = Vector<FakeResponse>.create();
+    responses.push(answer)!;
+    let server = FakeAws.start(responses, "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(queueUrl(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?; // not retried
+    match (outcome) {
+        Ok(_) => { return Check.fail("a missing queue was found"); }
+        Err(e) => {
+            Check.equalU64(400, e.status() as u64)?;
+            Check.equalText("QueueDoesNotExist", e.code())?;
+            Check.equalText("The specified queue does not exist.", e.message())?;
+            Check.equalText("req-1", e.requestId())?;
+            Check.isTrue(e.hasCode("AWS.SimpleQueueService.NonExistentQueue"), "the query protocol's code")?;
+            Check.isTrue(e.isNotFound(), "not found")?;
+            Check.isTrue(!e.isRetryable(), "not retryable")?;
+            let shown = errorText(e);
+            Check.equalText(
+                "QueueDoesNotExist (HTTP 400): The specified queue does not exist. (request req-1)",
+                shown.view(),
+            )?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn sqsRetriesThrottlingAndServerErrors() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(FakeResponse.json(400, "{\"__type\":\"com.amazonaws.sqs#ThrottlingException\",\"message\":\"Rate exceeded\"}"))!;
+    responses.push(FakeResponse.of(503, "Service Unavailable"))!;
+    responses.push(FakeResponse.json(200, "{\"QueueUrl\":\"https://example.test/q\"}"))!;
+    let server = FakeAws.start(responses, "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(queueUrl(config));
+    let seen = server.finish();
+    Check.equalU64(3, seen.length as u64)?;
+    signaturesOk(seen)?;
+    match (outcome) {
+        Ok(url) => { Check.equalText("https://example.test/q", url.view())?; }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+@test
+fn sqsGivesUpAfterTheLastAttempt() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    for (i in 0..4) {
+        responses.push(FakeResponse.json(500, "{\"__type\":\"InternalFailure\",\"message\":\"boom\"}"))!;
+    }
+    let server = FakeAws.start(responses, "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(queueUrl(config));
+    let seen = server.finish();
+    Check.equalU64(3, seen.length as u64)?;
+    match (outcome) {
+        Ok(_) => { return Check.fail("a failing request succeeded"); }
+        Err(e) => {
+            Check.equalU64(500, e.status() as u64)?;
+            Check.equalText("InternalFailure", e.code())?;
+            Check.isTrue(e.isRetryable(), "retryable")?;
+        }
+    }
+    return Ok();
+}
+
+async fn withToken(config: borrow AwsConfig) -> Result<String, AwsError> {
+    var tokened = config.clone()?;
+    tokened.credentials = Credentials.withToken(TEST_KEY, TEST_SECRET, TEST_TOKEN)?;
+    let sqs = SqsClient.withTls(tokened, null)?;
+    return await sqs.getQueueUrl("q");
+}
+
+@test
+fn sqsSessionTokenIsSentAndSigned() -> Result<void, TestFailure> {
+    let server = FakeAws.start(sqsResponses(["{\"QueueUrl\":\"u\"}"][..]), "sqs", false);
+    let config = server.config();
+    let outcome = Async.run(withToken(config));
+    let seen = server.finish();
+    match (outcome) {
+        Ok(_) => {}
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    Check.equalText(TEST_TOKEN, seen[0].header("X-Amz-Security-Token"))?;
+    Check.isTrue(seen[0].header("Authorization").contains("x-amz-security-token"), "the token is signed")?;
+    return Check.equalText("", seen[0].signature.view());
+}
+
+async fn wrongSecret(config: borrow AwsConfig) -> Result<String, AwsError> {
+    var wrong = config.clone()?;
+    wrong.credentials = Credentials.create(TEST_KEY, "not-the-secret")?;
+    let sqs = SqsClient.withTls(wrong, null)?;
+    return await sqs.getQueueUrl("q");
+}
+
+@test
+fn fakeServerNoticesAWrongSignature() -> Result<void, TestFailure> {
+    // The fake server's check is the tests' witness, so it must fail a signature made with another secret.
+    let server = FakeAws.start(sqsResponses(["{\"QueueUrl\":\"u\"}"][..]), "sqs", false);
+    let config = server.config();
+    let _ = Async.run(wrongSecret(config));
+    let seen = server.finish();
+    return Check.isTrue(seen[0].signature.view().startsWith("signature mismatch"), "a wrong signature is noticed");
+}

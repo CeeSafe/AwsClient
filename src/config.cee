@@ -1,0 +1,236 @@
+// A client's configuration: region, credentials, endpoints, retries and timeouts, given in code or read from the
+// environment and the shared config files as the AWS SDKs read them.
+
+/// When a request is sent again: after throttling, a transient error (`RequestTimeout`, `InternalError`), status
+/// 500, 502, 503 or 504, or a network failure, up to `maxAttempts` attempts in all. Before attempt `n + 1` the client
+/// waits a random time from 0 to `min(initialBackoffMs · 2ⁿ⁻¹, maxBackoffMs)` ("full jitter"), as the AWS SDKs'
+/// standard retry mode does.
+public struct RetryConfig {
+    /// Attempts in all, the first one included; 1 sends each request once.
+    public maxAttempts: u32;
+    public initialBackoffMs: u64;
+    public maxBackoffMs: u64;
+
+    /// The AWS SDKs' standard mode: 3 attempts, waits from 1 s growing to at most 20 s.
+    public fn standard() -> RetryConfig => RetryConfig { maxAttempts: 3, initialBackoffMs: 1000, maxBackoffMs: 20000 };
+
+    /// One attempt: no retries.
+    public fn never() -> RetryConfig => RetryConfig { maxAttempts: 1, initialBackoffMs: 0, maxBackoffMs: 0 };
+
+    /// The longest wait before attempt `attempt + 1`, where `attempt` counts from 1.
+    public fn ceiling(borrow this, attempt: u32) -> u64 {
+        var delay = this.initialBackoffMs;
+        var k: u32 = 1;
+        while (k < attempt && delay < this.maxBackoffMs) {
+            delay = delay.saturatingMul(2);
+            k += 1;
+        }
+        return delay.min(this.maxBackoffMs);
+    }
+}
+
+/// What a client needs to reach AWS: the region, the credentials, endpoint overrides, retries and timeouts.
+///
+/// ```
+/// var config = AwsConfig.create("eu-west-1", Credentials.create("AKIA…", "secret")?)?;
+/// config.setServiceEndpoint("s3", "http://127.0.0.1:9000")?;   // MinIO
+/// config.s3PathStyle = true;
+/// ```
+public struct AwsConfig {
+    /// The region requests are signed for and sent to: `us-east-1`; `auto` for Cloudflare R2.
+    public region: String;
+    public credentials: Credentials;
+    /// The endpoint of every service, overriding AWS's own (`AWS_ENDPOINT_URL`), or null.
+    public endpoint: String?;
+    /// Endpoints of single services, by the service's key (`sqs`, `s3`, `sesv2`): they win over `endpoint`.
+    public serviceEndpoints: Vector<Pair>;
+    public retry: RetryConfig;
+    /// Milliseconds to connect, and for the TLS handshake; 0 for no limit.
+    public connectTimeoutMs: u64;
+    /// Milliseconds for each attempt, from sending the request to the end of its answer; 0 for no limit. An SQS
+    /// receive that waits (`waitTimeSeconds`) needs more than its wait.
+    public timeoutMs: u64;
+    /// S3 addresses buckets in the path (`https://s3.region.amazonaws.com/bucket/key`) instead of the host name
+    /// (`https://bucket.s3.region.amazonaws.com/key`). MinIO and other S3-compatible services often need it.
+    public s3PathStyle: bool;
+    /// S3 signs `UNSIGNED-PAYLOAD` instead of the body's SHA-256 for uploads over HTTPS (TLS protects the body).
+    public s3UnsignedPayload: bool;
+
+    /// A configuration for `region` with `credentials`, AWS's own endpoints, the standard retries, 10 s to connect
+    /// and no limit on an attempt.
+    public fn create(region: StringView, credentials: Credentials) -> Result<AwsConfig, AwsError> {
+        checkRegion(region)?;
+        return Ok(
+            AwsConfig {
+                region: String.from(region)?,
+                credentials: credentials,
+                endpoint: null,
+                serviceEndpoints: Vector<Pair>.create(),
+                retry: RetryConfig.standard(),
+                connectTimeoutMs: 10000,
+                timeoutMs: 0,
+                s3PathStyle: false,
+                s3UnsignedPayload: false,
+            },
+        );
+    }
+
+    /// A configuration as the AWS SDKs find one: the region from `AWS_REGION`, `AWS_DEFAULT_REGION` or the
+    /// profile's `region` (else `us-east-1`); credentials from `CredentialsProvider.defaults()`; endpoints from
+    /// `AWS_ENDPOINT_URL_<SERVICE>` (`AWS_ENDPOINT_URL_SQS`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL_SESV2`),
+    /// `AWS_ENDPOINT_URL`, and the profile's `services` section and `endpoint_url`, unless
+    /// `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` is `true`; the profile is `AWS_PROFILE`, else `default`. This reads files
+    /// and blocks the thread: from async code, call it through `Async.blocking`.
+    public fn fromEnvironment() -> Result<AwsConfig, AwsError> {
+        let profile = Environment.variable("AWS_PROFILE") ?? "default";
+        let files = ProfileFiles.load("", "")?;
+        let credentials = CredentialsProvider.defaults()?.resolve()?;
+        return AwsConfig.fromFiles(borrow files, profile, credentials);
+    }
+
+    /// As `fromEnvironment`, with the shared files already read and the credentials given.
+    public fn fromFiles(
+        files: borrow ProfileFiles,
+        profile: StringView,
+        credentials: Credentials,
+    ) -> Result<AwsConfig, AwsError> {
+        let region = nonEmpty(
+            Environment.variable("AWS_REGION"),
+        ) ?? nonEmpty(Environment.variable("AWS_DEFAULT_REGION")) ??
+            files.value(profile, "region") ?? "us-east-1";
+        var config = AwsConfig.create(region.trim(), credentials)?;
+        let ignore = Environment.variable("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS") ?? "";
+        if (ignore.equalsIgnoreAsciiCase("true")) {
+            return Ok(config);
+        }
+        match (nonEmpty(Environment.variable("AWS_ENDPOINT_URL"))) {
+            Some(url) => { config.setEndpoint(url)?; }
+            null => {
+                match (files.value(profile, "endpoint_url")) {
+                    Some(url) => { config.setEndpoint(url)?; }
+                    null => {}
+                }
+            }
+        }
+        let services = ["sqs", "s3", "sesv2"];
+        let variables = ["AWS_ENDPOINT_URL_SQS", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL_SESV2"];
+        for (k in 0..3) {
+            match (nonEmpty(Environment.variable(variables[k]))) {
+                Some(url) => {
+                    config.setServiceEndpoint(services[k], url)?;
+                    continue;
+                }
+                null => {}
+            }
+            match (files.serviceEndpointUrl(profile, services[k])?) {
+                Some(url) => { config.setServiceEndpoint(services[k], url)?; }
+                null => {}
+            }
+        }
+        match (files.value(profile, "s3.addressing_style")) {
+            Some(style) => { config.s3PathStyle = style == "path"; }
+            null => {}
+        }
+        return Ok(config);
+    }
+
+    /// Sends every service's requests to `url` (`http://localhost:4566` for LocalStack).
+    public fn setEndpoint(borrow mut this, url: StringView) -> Result<void, AwsError> {
+        checkEndpoint(url)?;
+        this.endpoint = Some(String.from(url.trim())?);
+        return Ok();
+    }
+
+    /// Sends the requests of the service `service` (`sqs`, `s3`, `sesv2`) to `url`.
+    public fn setServiceEndpoint(borrow mut this, service: StringView, url: StringView) -> Result<void, AwsError> {
+        checkEndpoint(url)?;
+        for (i in 0..this.serviceEndpoints.length) {
+            if (this.serviceEndpoints[i].name.view() == service) {
+                this.serviceEndpoints[i].value = String.from(url.trim())?;
+                return Ok();
+            }
+        }
+        this.serviceEndpoints.push(Pair.of(service, url.trim())?)?;
+        return Ok();
+    }
+
+    /// The endpoint the service `service` is reached at, without a trailing `/`: its own override, else `endpoint`,
+    /// else AWS's `https://{prefix}.{region}.amazonaws.com` (`.amazonaws.com.cn` in China's regions).
+    public fn endpointFor(borrow this, service: StringView, prefix: StringView) -> Result<String, AllocError> {
+        for (i in 0..this.serviceEndpoints.length) {
+            if (this.serviceEndpoints[i].name.view() == service) {
+                return withoutSlash(this.serviceEndpoints[i].value.view());
+            }
+        }
+        match (borrow this.endpoint) {
+            Some(e) => { return withoutSlash(e.view()); }
+            null => {}
+        }
+        var url = String.create();
+        url.append("https://")?;
+        url.append(prefix)?;
+        url.append(".")?;
+        url.append(this.region.view())?;
+        url.append(if (this.region.view().startsWith("cn-")) ".amazonaws.com.cn" else ".amazonaws.com")?;
+        return Ok(url);
+    }
+
+    /// A copy.
+    public fn clone(borrow this) -> Result<AwsConfig, AllocError> {
+        let endpoint = match (borrow this.endpoint) {
+            Some(e) => Some(e.clone()?),
+            null => null,
+        };
+        return Ok(
+            AwsConfig {
+                region: this.region.clone()?,
+                credentials: this.credentials.clone()?,
+                endpoint: endpoint,
+                serviceEndpoints: Pairs.cloneAll(this.serviceEndpoints.view())?,
+                retry: this.retry,
+                connectTimeoutMs: this.connectTimeoutMs,
+                timeoutMs: this.timeoutMs,
+                s3PathStyle: this.s3PathStyle,
+                s3UnsignedPayload: this.s3UnsignedPayload,
+            },
+        );
+    }
+}
+
+fn nonEmpty(value: StringView?) -> StringView? {
+    let v = value ?? { return null; };
+    return if (v.trim().length == 0) null else Some(v.trim());
+}
+
+fn withoutSlash(url: StringView) -> Result<String, AllocError> {
+    var end = url.length;
+    while (end > 0 && url.bytes()[end - 1] == '/') {
+        end -= 1;
+    }
+    return String.from(url[0..end]);
+}
+
+/// A region is a host name's label: letters, digits and `-`, so that it can go in a host name and a credential scope.
+fn checkRegion(region: StringView) -> Result<void, AwsError> {
+    if (region.length == 0 || region.length > 63) {
+        return Err(AwsError.config("the AWS region is empty or too long"));
+    }
+    for (b in region.bytes()) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-';
+        if (!ok) {
+            return Err(AwsError.config("the AWS region may hold only letters, digits and '-'"));
+        }
+    }
+    return Ok();
+}
+
+/// An endpoint is an absolute `http://` or `https://` URL with a host and no query.
+fn checkEndpoint(url: StringView) -> Result<void, AwsError> {
+    let parts = UrlText.split(url.trim()) ?? {
+        return Err(AwsError.config("an endpoint must be an http:// or https:// URL"));
+    };
+    if (parts.query.length > 0) {
+        return Err(AwsError.config("an endpoint URL can't have a query"));
+    }
+    return Ok();
+}

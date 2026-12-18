@@ -1,0 +1,645 @@
+// Amazon SQS over the AWS JSON 1.0 protocol: `POST /` with `Content-Type: application/x-amz-json-1.0` and
+// `X-Amz-Target: AmazonSQS.<Operation>`. The operations Laravel's `sqs` queue driver uses.
+import httpclient.Method;
+import ceetls_web.TlsConfig;
+import json;
+
+/// The most messages one `SendMessageBatch` or `ReceiveMessage` takes.
+public const SQS_MAX_BATCH: usize = 10;
+
+/// What a sent message carries besides its body.
+public struct SqsSendOptions {
+    /// Seconds to keep the message hidden after it arrives, 0 to 900; null for the queue's own delay. A FIFO queue
+    /// takes no per-message delay.
+    public delaySeconds: u32?;
+    /// The message group of a FIFO queue's message (`MessageGroupId`).
+    public groupId: String?;
+    /// The deduplication ID of a FIFO queue's message (`MessageDeduplicationId`).
+    public deduplicationId: String?;
+    /// String message attributes (`MessageAttributes`, `DataType` `String`), by name.
+    public attributes: Vector<Pair>;
+
+    /// Nothing besides the body: the queue's delay, no group, no attributes.
+    public fn none() -> SqsSendOptions =>
+        SqsSendOptions { delaySeconds: null, groupId: null, deduplicationId: null, attributes: Vector<Pair>.create() };
+
+    /// Sets the FIFO message group.
+    public fn setGroupId(borrow mut this, id: StringView) -> Result<void, AllocError> {
+        this.groupId = Some(String.from(id)?);
+        return Ok();
+    }
+
+    /// Sets the FIFO deduplication ID.
+    public fn setDeduplicationId(borrow mut this, id: StringView) -> Result<void, AllocError> {
+        this.deduplicationId = Some(String.from(id)?);
+        return Ok();
+    }
+
+    /// Adds a string message attribute.
+    public fn addAttribute(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> =>
+        this.attributes.push(Pair.of(name, value)?);
+}
+
+/// One message of a `SendMessageBatch`.
+public struct SqsBatchEntry {
+    /// The entry's ID within the batch, which the result's entries name: letters, digits, `-` and `_`.
+    public id: String;
+    public body: String;
+    public options: SqsSendOptions;
+
+    /// An entry with `id` and `body`, and no options.
+    public fn create(id: StringView, body: StringView) -> Result<SqsBatchEntry, AllocError> =>
+        Ok(SqsBatchEntry { id: String.from(id)?, body: String.from(body)?, options: SqsSendOptions.none() });
+}
+
+/// What SQS answered to a sent message.
+public struct SqsSent {
+    public messageId: String;
+    /// The MD5 of the body, in hexadecimal.
+    public md5OfBody: String;
+    /// A FIFO queue's sequence number for the message, or empty.
+    public sequenceNumber: String;
+}
+
+/// An entry of a batch that SQS took.
+public struct SqsBatchSent {
+    public id: String;
+    public messageId: String;
+    public md5OfBody: String;
+}
+
+/// An entry of a batch that SQS refused.
+public struct SqsBatchFailure {
+    public id: String;
+    public code: String;
+    public message: String;
+    /// Whether the entry itself was at fault (so sending it again will fail again).
+    public senderFault: bool;
+}
+
+/// What SQS answered to `SendMessageBatch`: the entries it took and those it refused.
+public struct SqsBatchResult {
+    public successful: Vector<SqsBatchSent>;
+    public failed: Vector<SqsBatchFailure>;
+}
+
+/// What `ReceiveMessage` asks for.
+public struct SqsReceiveOptions {
+    /// Messages at most, 1 to 10.
+    public maxMessages: u32;
+    /// Seconds the received messages stay hidden from other receivers; null for the queue's visibility timeout.
+    public visibilityTimeout: u32?;
+    /// Seconds to wait for a message when there is none (long polling), 0 to 20; null for the queue's own wait.
+    public waitTimeSeconds: u32?;
+    /// The system attributes to return (`MessageSystemAttributeNames`): `ApproximateReceiveCount`, `SentTimestamp`,
+    /// `MessageGroupId`, `All`, …
+    public systemAttributes: Vector<String>;
+    /// The message attributes to return (`MessageAttributeNames`): names, `All` or `prefix.*`.
+    public messageAttributes: Vector<String>;
+    /// A FIFO queue's receive request attempt ID, or null.
+    public receiveRequestAttemptId: String?;
+
+    /// One message, the queue's visibility timeout and wait, no attributes.
+    public fn create() -> SqsReceiveOptions => SqsReceiveOptions {
+        maxMessages: 1,
+        visibilityTimeout: null,
+        waitTimeSeconds: null,
+        systemAttributes: Vector<String>.create(),
+        messageAttributes: Vector<String>.create(),
+        receiveRequestAttemptId: null,
+    };
+
+    /// Asks for the system attribute `name` too.
+    public fn addSystemAttribute(borrow mut this, name: StringView) -> Result<void, AllocError> =>
+        this.systemAttributes.push(String.from(name)?);
+
+    /// Asks for the message attribute `name` too.
+    public fn addMessageAttribute(borrow mut this, name: StringView) -> Result<void, AllocError> =>
+        this.messageAttributes.push(String.from(name)?);
+}
+
+/// A received message.
+public struct SqsMessage {
+    public messageId: String;
+    /// What deleting the message or changing its visibility takes.
+    public receiptHandle: String;
+    public body: String;
+    public md5OfBody: String;
+    /// The system attributes asked for, by name: `ApproximateReceiveCount` → `"1"`.
+    public attributes: Vector<Pair>;
+    /// The string and number message attributes asked for, by name (binary ones are left out).
+    public messageAttributes: Vector<Pair>;
+
+    /// The system attribute `name`, or null.
+    public fn attribute(borrow this, name: StringView) -> StringView? => Pairs.find(this.attributes.view(), name);
+
+    /// `ApproximateReceiveCount`, when it was asked for.
+    public fn receiveCount(borrow this) -> u32? => match (this.attribute("ApproximateReceiveCount")) {
+        Some(v) => v.parseInt<u32>(),
+        null => null,
+    };
+}
+
+/// A queue's attributes, by name: `ApproximateNumberOfMessages` → `"3"`.
+public struct SqsQueueAttributes {
+    public entries: Vector<Pair>;
+
+    /// The attribute `name`, or null.
+    public fn get(borrow this, name: StringView) -> StringView? => Pairs.find(this.entries.view(), name);
+
+    /// The attribute `name` as a count, or null when it is missing or not a number.
+    public fn count(borrow this, name: StringView) -> u64? => match (this.get(name)) {
+        Some(v) => v.parseInt<u64>(),
+        null => null,
+    };
+}
+
+/// An SQS client. It belongs to the thread that made it, as its HTTP client does.
+///
+/// ```
+/// let sqs = await SqsClient.connect(config)?;
+/// let url = await sqs.getQueueUrl("emails")?;
+/// var options = SqsSendOptions.none();
+/// options.delaySeconds = Some(30);
+/// let sent = await sqs.sendMessage(url.view(), "{\"job\":1}", options)?;
+/// ```
+public struct SqsClient {
+    http: AwsHttp;
+
+    /// A client for `config`. An `https://` endpoint reads the system's trusted certificates, which blocks the
+    /// thread; from async code use `connect`, or `withTls`.
+    public fn create(config: borrow AwsConfig) -> Result<SqsClient, AwsError> {
+        let tls = tlsFor(config, "sqs", "sqs", null)?;
+        return SqsClient.withTls(config, tls);
+    }
+
+    /// A client for `config` that reaches an `https://` endpoint with `tls`.
+    public fn withTls(config: borrow AwsConfig, tls: TlsConfig?) -> Result<SqsClient, AwsError> =>
+        Ok(SqsClient { http: AwsHttp.create(config, "sqs", "sqs", "sqs", Protocol.AwsJson, tls)? });
+
+    /// A client for `config`, reading the system's trusted certificates off the task's thread when the endpoint is
+    /// `https://`.
+    public async fn connect(config: borrow AwsConfig) -> Result<SqsClient, AwsError> {
+        if (!needsTls(config, "sqs", "sqs")?) {
+            return SqsClient.withTls(config, null);
+        }
+        let tls = await Async.blocking(() => systemTls())?;
+        return SqsClient.withTls(config, Some(tls));
+    }
+
+    /// The endpoint requests go to.
+    public fn endpoint(borrow this) -> StringView => this.http.endpoint.view();
+
+    async fn call(borrow this, operation: StringView, body: Vector<u8>) -> Result<JsonValue, AwsError> {
+        var request = this.http.request(Method.Post, "/")?;
+        request.header("Content-Type", "application/x-amz-json-1.0")?;
+        var target = String.create();
+        target.append("AmazonSQS.")?;
+        target.append(operation)?;
+        request.header("X-Amz-Target", target.view())?;
+        // Asks SQS for the query protocol's error code too (`x-amzn-query-error`), as the AWS SDKs do.
+        request.header("x-amzn-query-mode", "true")?;
+        request.body = body;
+        let response = await this.http.send(request, false)?;
+        if (response.body.length == 0) {
+            return Ok(JsonValue.object());
+        }
+        return match (Json.parse(response.body.view())) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(AwsError.response("SQS's answer isn't JSON")),
+        };
+    }
+
+    /// The URL of the queue named `name` (`GetQueueUrl`), in the caller's account or `ownerAccountId`'s.
+    public async fn getQueueUrl(borrow this, name: StringView) -> Result<String, AwsError> =>
+        await this.getQueueUrlOf(name, "");
+
+    /// The URL of the queue named `name` in the account `ownerAccountId` (empty: the caller's).
+    public async fn getQueueUrlOf(
+        borrow this,
+        name: StringView,
+        ownerAccountId: StringView,
+    ) -> Result<String, AwsError> {
+        var w = JsonWriter.compact();
+        let written = writeGetQueueUrl(mut w, name, ownerAccountId);
+        let body = jsonBody(written, w)?;
+        let answer = await this.call("GetQueueUrl", body)?;
+        let url = jsonString(answer, "QueueUrl") ?? { return Err(AwsError.response("SQS's answer has no QueueUrl")); };
+        return Ok(String.from(url)?);
+    }
+
+    /// Sends a message with `body` to the queue at `queueUrl` (`SendMessage`).
+    public async fn sendMessage(
+        borrow this,
+        queueUrl: StringView,
+        body: StringView,
+        options: borrow SqsSendOptions,
+    ) -> Result<SqsSent, AwsError> {
+        checkDelay(options)?;
+        var w = JsonWriter.compact();
+        let written = writeSendMessage(mut w, queueUrl, body, options);
+        let request = jsonBody(written, w)?;
+        let answer = await this.call("SendMessage", request)?;
+        return Ok(
+            SqsSent {
+                messageId: String.from(jsonString(answer, "MessageId") ?? "")?,
+                md5OfBody: String.from(jsonString(answer, "MD5OfMessageBody") ?? "")?,
+                sequenceNumber: String.from(jsonString(answer, "SequenceNumber") ?? "")?,
+            },
+        );
+    }
+
+    /// Sends up to 10 messages to the queue at `queueUrl` in one request (`SendMessageBatch`). SQS may take some
+    /// and refuse others: the result says which. SQS refuses the whole batch over 1 MiB.
+    public async fn sendMessageBatch(
+        borrow this,
+        queueUrl: StringView,
+        entries: Slice<SqsBatchEntry>,
+    ) -> Result<SqsBatchResult, AwsError> {
+        if (entries.length == 0 || entries.length > SQS_MAX_BATCH) {
+            return Err(AwsError.invalid("a batch holds 1 to 10 messages"));
+        }
+        for (e in entries) {
+            checkDelay(e.options)?;
+        }
+        var w = JsonWriter.compact();
+        let written = writeSendBatch(mut w, queueUrl, entries);
+        let request = jsonBody(written, w)?;
+        let answer = await this.call("SendMessageBatch", request)?;
+        var result = SqsBatchResult {
+            successful: Vector<SqsBatchSent>.create(),
+            failed: Vector<SqsBatchFailure>.create(),
+        };
+        match (answer.get("Successful")) {
+            Some(list) => {
+                for (i in 0..list.length()) {
+                    let item = list.at(i) ?? { continue; };
+                    result.successful.push(
+                        SqsBatchSent {
+                            id: String.from(jsonString(item, "Id") ?? "")?,
+                            messageId: String.from(jsonString(item, "MessageId") ?? "")?,
+                            md5OfBody: String.from(jsonString(item, "MD5OfMessageBody") ?? "")?,
+                        },
+                    )?;
+                }
+            }
+            null => {}
+        }
+        match (answer.get("Failed")) {
+            Some(list) => {
+                for (i in 0..list.length()) {
+                    let item = list.at(i) ?? { continue; };
+                    let fault = match (item.get("SenderFault")) {
+                        Some(f) => f.asBool() ?? false,
+                        null => false,
+                    };
+                    result.failed.push(
+                        SqsBatchFailure {
+                            id: String.from(jsonString(item, "Id") ?? "")?,
+                            code: String.from(jsonString(item, "Code") ?? "")?,
+                            message: String.from(jsonString(item, "Message") ?? "")?,
+                            senderFault: fault,
+                        },
+                    )?;
+                }
+            }
+            null => {}
+        }
+        return Ok(result);
+    }
+
+    /// Up to `maxMessages` messages from the queue at `queueUrl` (`ReceiveMessage`); none when the queue has none
+    /// within the wait.
+    public async fn receiveMessage(
+        borrow this,
+        queueUrl: StringView,
+        options: borrow SqsReceiveOptions,
+    ) -> Result<Vector<SqsMessage>, AwsError> {
+        if (options.maxMessages == 0 || options.maxMessages > 10) {
+            return Err(AwsError.invalid("ReceiveMessage takes 1 to 10 messages"));
+        }
+        match (options.waitTimeSeconds) {
+            Some(w) => {
+                if (w > 20) {
+                    return Err(AwsError.invalid("SQS waits at most 20 seconds for a message"));
+                }
+            }
+            null => {}
+        }
+        var w = JsonWriter.compact();
+        let written = writeReceive(mut w, queueUrl, options);
+        let request = jsonBody(written, w)?;
+        let answer = await this.call("ReceiveMessage", request)?;
+        var messages = Vector<SqsMessage>.create();
+        let list = answer.get("Messages") ?? { return Ok(messages); };
+        for (i in 0..list.length()) {
+            let item = list.at(i) ?? { continue; };
+            var message = SqsMessage {
+                messageId: String.from(jsonString(item, "MessageId") ?? "")?,
+                receiptHandle: String.from(jsonString(item, "ReceiptHandle") ?? "")?,
+                body: String.from(jsonString(item, "Body") ?? "")?,
+                md5OfBody: String.from(jsonString(item, "MD5OfBody") ?? "")?,
+                attributes: Vector<Pair>.create(),
+                messageAttributes: Vector<Pair>.create(),
+            };
+            readMembers(item, "Attributes", "", mut message.attributes)?;
+            readMembers(item, "MessageAttributes", "StringValue", mut message.messageAttributes)?;
+            messages.push(message)?;
+        }
+        return Ok(messages);
+    }
+
+    /// Deletes the received message with `receiptHandle` from the queue at `queueUrl` (`DeleteMessage`).
+    public async fn deleteMessage(
+        borrow this,
+        queueUrl: StringView,
+        receiptHandle: StringView,
+    ) -> Result<void, AwsError> {
+        var w = JsonWriter.compact();
+        let written = writeReceipt(mut w, queueUrl, receiptHandle, null);
+        let request = jsonBody(written, w)?;
+        let _ = await this.call("DeleteMessage", request)?;
+        return Ok();
+    }
+
+    /// Hides the received message with `receiptHandle` for `seconds` from now, 0 to 43200
+    /// (`ChangeMessageVisibility`); 0 makes it visible at once.
+    public async fn changeMessageVisibility(
+        borrow this,
+        queueUrl: StringView,
+        receiptHandle: StringView,
+        seconds: u32,
+    ) -> Result<void, AwsError> {
+        if (seconds > 43200) {
+            return Err(AwsError.invalid("SQS hides a message for at most 12 hours"));
+        }
+        var w = JsonWriter.compact();
+        let written = writeReceipt(mut w, queueUrl, receiptHandle, Some(seconds));
+        let request = jsonBody(written, w)?;
+        let _ = await this.call("ChangeMessageVisibility", request)?;
+        return Ok();
+    }
+
+    /// The attributes `names` of the queue at `queueUrl` (`GetQueueAttributes`): `ApproximateNumberOfMessages`,
+    /// `ApproximateNumberOfMessagesDelayed`, `ApproximateNumberOfMessagesNotVisible`, `All`, …
+    public async fn getQueueAttributes(
+        borrow this,
+        queueUrl: StringView,
+        names: Slice<StringView>,
+    ) -> Result<SqsQueueAttributes, AwsError> {
+        var w = JsonWriter.compact();
+        let written = writeAttributes(mut w, queueUrl, names);
+        let request = jsonBody(written, w)?;
+        let answer = await this.call("GetQueueAttributes", request)?;
+        var attributes = SqsQueueAttributes { entries: Vector<Pair>.create() };
+        readMembers(answer, "Attributes", "", mut attributes.entries)?;
+        return Ok(attributes);
+    }
+
+    /// Deletes every message of the queue at `queueUrl` (`PurgeQueue`). SQS allows one purge a minute per queue.
+    public async fn purgeQueue(borrow this, queueUrl: StringView) -> Result<void, AwsError> {
+        var w = JsonWriter.compact();
+        let written = writeQueueOnly(mut w, queueUrl);
+        let request = jsonBody(written, w)?;
+        let _ = await this.call("PurgeQueue", request)?;
+        return Ok();
+    }
+}
+
+fn checkDelay(options: borrow SqsSendOptions) -> Result<void, AwsError> {
+    match (options.delaySeconds) {
+        Some(d) => {
+            if (d > 900) {
+                return Err(AwsError.invalid("SQS delays a message by at most 900 seconds"));
+            }
+        }
+        null => {}
+    }
+    return Ok();
+}
+
+/// Adds the members of the object `parent[key]` whose values are strings (with `inner`, the string member `inner`
+/// of each value) to `out`.
+fn readMembers(
+    parent: borrow JsonValue,
+    key: StringView,
+    inner: StringView,
+    out: borrow mut Vector<Pair>,
+) -> Result<void, AllocError> {
+    let member = parent.get(key) ?? { return Ok(); };
+    let o = member.asObject() ?? { return Ok(); };
+    for (k in 0..o.length()) {
+        let value = o.valueAt(k);
+        let text = if (inner.length == 0) value.asStr() else jsonString(value, inner);
+        match (text) {
+            Some(t) => { out.push(Pair.of(o.keyAt(k), t)?)?; }
+            null => {}
+        }
+    }
+    return Ok();
+}
+
+/// A JSON object's string member `key`, or null.
+fn jsonString<region r>(value: borrow(r) JsonValue, key: StringView) -> StringView<r>? => match (value.get(key)) {
+    Some(v) => v.asStr(),
+    null => null,
+};
+
+/// The bytes `w` holds once `written` says the writing went well, or the error as an `AwsError`.
+fn jsonBody(written: Result<void, JsonWriteError>, w: JsonWriter) -> Result<Vector<u8>, AwsError> {
+    match (written) {
+        Ok() => {}
+        Err(_) => { return Err(AwsError.invalid("couldn't write the request's JSON")); }
+    }
+    return match (w.finish()) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(AwsError.invalid("couldn't write the request's JSON")),
+    };
+}
+
+fn writeGetQueueUrl(w: borrow mut JsonWriter, name: StringView, owner: StringView) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("QueueName")?;
+    w.string(name)?;
+    if (owner.length > 0) {
+        w.key("QueueOwnerAWSAccountId")?;
+        w.string(owner)?;
+    }
+    return w.endObject();
+}
+
+fn writeSendFields(
+    w: borrow mut JsonWriter,
+    body: StringView,
+    options: borrow SqsSendOptions,
+) -> Result<void, JsonWriteError> {
+    w.key("MessageBody")?;
+    w.string(body)?;
+    match (options.delaySeconds) {
+        Some(d) => {
+            w.key("DelaySeconds")?;
+            w.u64(d as u64)?;
+        }
+        null => {}
+    }
+    match (borrow options.groupId) {
+        Some(g) => {
+            w.key("MessageGroupId")?;
+            w.string(g.view())?;
+        }
+        null => {}
+    }
+    match (borrow options.deduplicationId) {
+        Some(d) => {
+            w.key("MessageDeduplicationId")?;
+            w.string(d.view())?;
+        }
+        null => {}
+    }
+    if (options.attributes.length > 0) {
+        w.key("MessageAttributes")?;
+        w.beginObject()?;
+        for (a in options.attributes.view()) {
+            w.key(a.name.view())?;
+            w.beginObject()?;
+            w.key("DataType")?;
+            w.string("String")?;
+            w.key("StringValue")?;
+            w.string(a.value.view())?;
+            w.endObject()?;
+        }
+        w.endObject()?;
+    }
+    return Ok();
+}
+
+fn writeSendMessage(
+    w: borrow mut JsonWriter,
+    url: StringView,
+    body: StringView,
+    options: borrow SqsSendOptions,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("QueueUrl")?;
+    w.string(url)?;
+    writeSendFields(w, body, options)?;
+    return w.endObject();
+}
+
+fn writeSendBatch(
+    w: borrow mut JsonWriter,
+    url: StringView,
+    entries: Slice<SqsBatchEntry>,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("QueueUrl")?;
+    w.string(url)?;
+    w.key("Entries")?;
+    w.beginArray()?;
+    for (e in entries) {
+        w.beginObject()?;
+        w.key("Id")?;
+        w.string(e.id.view())?;
+        writeSendFields(w, e.body.view(), e.options)?;
+        w.endObject()?;
+    }
+    w.endArray()?;
+    return w.endObject();
+}
+
+fn writeReceive(
+    w: borrow mut JsonWriter,
+    url: StringView,
+    options: borrow SqsReceiveOptions,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("QueueUrl")?;
+    w.string(url)?;
+    w.key("MaxNumberOfMessages")?;
+    w.u64(options.maxMessages as u64)?;
+    match (options.visibilityTimeout) {
+        Some(v) => {
+            w.key("VisibilityTimeout")?;
+            w.u64(v as u64)?;
+        }
+        null => {}
+    }
+    match (options.waitTimeSeconds) {
+        Some(v) => {
+            w.key("WaitTimeSeconds")?;
+            w.u64(v as u64)?;
+        }
+        null => {}
+    }
+    if (options.systemAttributes.length > 0) {
+        w.key("MessageSystemAttributeNames")?;
+        w.beginArray()?;
+        for (a in options.systemAttributes.view()) {
+            w.string(a.view())?;
+        }
+        w.endArray()?;
+    }
+    if (options.messageAttributes.length > 0) {
+        w.key("MessageAttributeNames")?;
+        w.beginArray()?;
+        for (a in options.messageAttributes.view()) {
+            w.string(a.view())?;
+        }
+        w.endArray()?;
+    }
+    match (borrow options.receiveRequestAttemptId) {
+        Some(id) => {
+            w.key("ReceiveRequestAttemptId")?;
+            w.string(id.view())?;
+        }
+        null => {}
+    }
+    return w.endObject();
+}
+
+fn writeReceipt(
+    w: borrow mut JsonWriter,
+    url: StringView,
+    receipt: StringView,
+    visibility: u32?,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("QueueUrl")?;
+    w.string(url)?;
+    w.key("ReceiptHandle")?;
+    w.string(receipt)?;
+    match (visibility) {
+        Some(v) => {
+            w.key("VisibilityTimeout")?;
+            w.u64(v as u64)?;
+        }
+        null => {}
+    }
+    return w.endObject();
+}
+
+fn writeAttributes(
+    w: borrow mut JsonWriter,
+    url: StringView,
+    names: Slice<StringView>,
+) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("QueueUrl")?;
+    w.string(url)?;
+    if (names.length > 0) {
+        w.key("AttributeNames")?;
+        w.beginArray()?;
+        for (n in names) {
+            w.string(n)?;
+        }
+        w.endArray()?;
+    }
+    return w.endObject();
+}
+
+fn writeQueueOnly(w: borrow mut JsonWriter, url: StringView) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    w.key("QueueUrl")?;
+    w.string(url)?;
+    return w.endObject();
+}
