@@ -1,0 +1,303 @@
+// Amazon SES v2 over REST JSON: `SendEmail`, as a raw MIME message (what Laravel's `ses` mailer sends, so that
+// attachments, inline images and custom header fields arrive) or as a simple message SES builds.
+import httpclient.Method;
+import ceetls_web.TlsConfig;
+import encoding.Base64;
+import json;
+
+/// An email for `SendEmail`.
+///
+/// ```
+/// var email = SesEmail.raw(mime.view())?;
+/// email.addTo("ada@example.com")?;
+/// email.addTag("kind", "welcome")?;
+/// email.configurationSetName = Some(String.from("transactional")?);
+/// let sent = await ses.sendEmail(email)?;
+/// ```
+public struct SesEmail {
+    /// `FromEmailAddress`. A raw message may leave it empty: SES then takes the `From` field of the message.
+    public from: String;
+    /// The recipients. A raw message may leave them empty: SES then takes the message's `To`, `Cc` and `Bcc`.
+    public to: Vector<String>;
+    public cc: Vector<String>;
+    public bcc: Vector<String>;
+    /// `ReplyToAddresses` (a simple message only; a raw message has its own `Reply-To`).
+    public replyTo: Vector<String>;
+    /// Where bounces and complaints go (`FeedbackForwardingEmailAddress`); empty: the sender.
+    public feedbackForwardingAddress: String;
+    /// The MIME message, for a raw email.
+    public rawMessage: Vector<u8>;
+    /// Whether this is a raw email (`Content.Raw`) or a simple one (`Content.Simple`).
+    public isRaw: bool;
+    /// A simple email's subject.
+    public subject: String;
+    /// A simple email's plain-text body; with `htmlBody`, the email has both.
+    public textBody: String?;
+    /// A simple email's HTML body.
+    public htmlBody: String?;
+    /// A simple email's extra header fields (`Content.Simple.Headers`).
+    public headers: Vector<Pair>;
+    /// `EmailTags`, for the configuration set's event destinations: names and values of letters, digits, `_` and
+    /// `-`, at most 256 characters each.
+    public tags: Vector<Pair>;
+    /// `ConfigurationSetName`.
+    public configurationSetName: String?;
+
+    fn empty() -> SesEmail => SesEmail {
+        from: String.create(),
+        to: Vector<String>.create(),
+        cc: Vector<String>.create(),
+        bcc: Vector<String>.create(),
+        replyTo: Vector<String>.create(),
+        feedbackForwardingAddress: String.create(),
+        rawMessage: Vector<u8>.create(),
+        isRaw: false,
+        subject: String.create(),
+        textBody: null,
+        htmlBody: null,
+        headers: Vector<Pair>.create(),
+        tags: Vector<Pair>.create(),
+        configurationSetName: null,
+    };
+
+    /// A raw email: the whole MIME message, header fields and all, as it is to be delivered.
+    public fn raw(message: Slice<u8>) -> Result<SesEmail, AllocError> {
+        var email = SesEmail.empty();
+        email.isRaw = true;
+        email.rawMessage.extend(message)?;
+        return Ok(email);
+    }
+
+    /// A simple email from `from` with `subject`; give it a body with `textBody` or `htmlBody`, or both.
+    public fn simple(from: StringView, subject: StringView) -> Result<SesEmail, AllocError> {
+        var email = SesEmail.empty();
+        email.from.append(from)?;
+        email.subject.append(subject)?;
+        return Ok(email);
+    }
+
+    public fn addTo(borrow mut this, address: StringView) -> Result<void, AllocError> =>
+        this.to.push(String.from(address)?);
+
+    public fn addCc(borrow mut this, address: StringView) -> Result<void, AllocError> =>
+        this.cc.push(String.from(address)?);
+
+    public fn addBcc(borrow mut this, address: StringView) -> Result<void, AllocError> =>
+        this.bcc.push(String.from(address)?);
+
+    public fn addReplyTo(borrow mut this, address: StringView) -> Result<void, AllocError> =>
+        this.replyTo.push(String.from(address)?);
+
+    public fn addTag(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> =>
+        this.tags.push(Pair.of(name, value)?);
+
+    /// A header field for a simple email.
+    public fn addHeader(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> =>
+        this.headers.push(Pair.of(name, value)?);
+}
+
+/// What SES answered to `SendEmail`.
+public struct SesSent {
+    /// The ID SES gave the message (it appears in the delivered message's `Message-ID` as
+    /// `<id@email.amazonses.com>`).
+    public messageId: String;
+}
+
+/// An SES v2 client. It belongs to the thread that made it, as its HTTP client does.
+public struct SesClient {
+    http: AwsHttp;
+
+    /// A client for `config` (the endpoint `email.<region>.amazonaws.com`, or the `sesv2` service's own). An
+    /// `https://` endpoint reads the system's trusted certificates, which blocks the thread; from async code use
+    /// `connect`, or `withTls`.
+    public fn create(config: borrow AwsConfig) -> Result<SesClient, AwsError> {
+        let tls = tlsFor(config, "sesv2", "email", null)?;
+        return SesClient.withTls(config, tls);
+    }
+
+    /// A client for `config` that reaches an `https://` endpoint with `tls`.
+    public fn withTls(config: borrow AwsConfig, tls: TlsConfig?) -> Result<SesClient, AwsError> =>
+        Ok(SesClient { http: AwsHttp.create(config, "sesv2", "email", "ses", Protocol.RestJson, tls)? });
+
+    /// A client for `config`, reading the system's trusted certificates off the task's thread when the endpoint is
+    /// `https://`.
+    public async fn connect(config: borrow AwsConfig) -> Result<SesClient, AwsError> {
+        if (!needsTls(config, "sesv2", "email")?) {
+            return SesClient.withTls(config, null);
+        }
+        let tls = await Async.blocking(() => systemTls())?;
+        return SesClient.withTls(config, Some(tls));
+    }
+
+    /// The endpoint requests go to.
+    public fn endpoint(borrow this) -> StringView => this.http.endpoint.view();
+
+    /// Sends `email` (`SendEmail`). An error with a 4xx status but 408, 409 and 429 (`MessageRejected`,
+    /// `MailFromDomainNotVerifiedException`, `AccountSuspendedException`, …) will fail again if sent again:
+    /// `AwsError.isPermanent`.
+    public async fn sendEmail(borrow this, email: borrow SesEmail) -> Result<SesSent, AwsError> {
+        checkEmail(email)?;
+        var encoded = Vector<u8>.create();
+        if (email.isRaw) {
+            Base64.encode(email.rawMessage.view(), mut encoded)?;
+        }
+        var w = JsonWriter.compact();
+        let written = writeSendEmail(mut w, email, StringView.fromUtf8(encoded.view()) ?? "");
+        let body = jsonBody(written, w)?;
+        var request = this.http.request(Method.Post, "/v2/email/outbound-emails")?;
+        request.header("Content-Type", "application/json")?;
+        request.body = body;
+        let response = await this.http.send(request, false)?;
+        let answer = match (Json.parse(response.body.view())) {
+            Ok(v) => v,
+            Err(_) => { return Err(AwsError.response("SES's answer isn't JSON")); }
+        };
+        let id = jsonString(answer, "MessageId") ?? { return Err(AwsError.response("SES's answer has no MessageId")); };
+        return Ok(SesSent { messageId: String.from(id)? });
+    }
+}
+
+fn checkEmail(email: borrow SesEmail) -> Result<void, AwsError> {
+    if (email.isRaw) {
+        if (email.rawMessage.length == 0) {
+            return Err(AwsError.invalid("a raw email's message is empty"));
+        }
+    } else {
+        if (email.from.length == 0) {
+            return Err(AwsError.invalid("a simple email needs a sender"));
+        }
+        if (email.textBody.isNull() && email.htmlBody.isNull()) {
+            return Err(AwsError.invalid("a simple email needs a text or HTML body"));
+        }
+        if (email.to.length + email.cc.length + email.bcc.length == 0) {
+            return Err(AwsError.invalid("a simple email needs a recipient"));
+        }
+    }
+    for (t in email.tags.view()) {
+        if (!isTagText(t.name.view()) || !isTagText(t.value.view())) {
+            return Err(AwsError.invalid("an email tag's name and value are 1 to 256 letters, digits, '_' and '-'"));
+        }
+    }
+    return Ok();
+}
+
+fn isTagText(text: StringView) -> bool {
+    let b = text.bytes();
+    if (b.length == 0 || b.length > 256) {
+        return false;
+    }
+    for (c in b) {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn writeAddresses(
+    w: borrow mut JsonWriter,
+    key: StringView,
+    list: borrow Vector<String>,
+) -> Result<void, JsonWriteError> {
+    if (list.length == 0) {
+        return Ok();
+    }
+    w.key(key)?;
+    w.beginArray()?;
+    for (a in list.view()) {
+        w.string(a.view())?;
+    }
+    return w.endArray();
+}
+
+fn writeContent(w: borrow mut JsonWriter, key: StringView, text: StringView) -> Result<void, JsonWriteError> {
+    w.key(key)?;
+    w.beginObject()?;
+    w.key("Data")?;
+    w.string(text)?;
+    w.key("Charset")?;
+    w.string("UTF-8")?;
+    return w.endObject();
+}
+
+fn writeSendEmail(w: borrow mut JsonWriter, email: borrow SesEmail, raw: StringView) -> Result<void, JsonWriteError> {
+    w.beginObject()?;
+    if (email.from.length > 0) {
+        w.key("FromEmailAddress")?;
+        w.string(email.from.view())?;
+    }
+    if (email.to.length + email.cc.length + email.bcc.length > 0) {
+        w.key("Destination")?;
+        w.beginObject()?;
+        writeAddresses(w, "ToAddresses", email.to)?;
+        writeAddresses(w, "CcAddresses", email.cc)?;
+        writeAddresses(w, "BccAddresses", email.bcc)?;
+        w.endObject()?;
+    }
+    writeAddresses(w, "ReplyToAddresses", email.replyTo)?;
+    if (email.feedbackForwardingAddress.length > 0) {
+        w.key("FeedbackForwardingEmailAddress")?;
+        w.string(email.feedbackForwardingAddress.view())?;
+    }
+    w.key("Content")?;
+    w.beginObject()?;
+    if (email.isRaw) {
+        w.key("Raw")?;
+        w.beginObject()?;
+        w.key("Data")?;
+        w.string(raw)?;
+        w.endObject()?;
+    } else {
+        w.key("Simple")?;
+        w.beginObject()?;
+        writeContent(w, "Subject", email.subject.view())?;
+        w.key("Body")?;
+        w.beginObject()?;
+        match (borrow email.textBody) {
+            Some(t) => { writeContent(w, "Text", t.view())?; }
+            null => {}
+        }
+        match (borrow email.htmlBody) {
+            Some(h) => { writeContent(w, "Html", h.view())?; }
+            null => {}
+        }
+        w.endObject()?;
+        if (email.headers.length > 0) {
+            w.key("Headers")?;
+            w.beginArray()?;
+            for (h in email.headers.view()) {
+                w.beginObject()?;
+                w.key("Name")?;
+                w.string(h.name.view())?;
+                w.key("Value")?;
+                w.string(h.value.view())?;
+                w.endObject()?;
+            }
+            w.endArray()?;
+        }
+        w.endObject()?;
+    }
+    w.endObject()?;
+    if (email.tags.length > 0) {
+        w.key("EmailTags")?;
+        w.beginArray()?;
+        for (t in email.tags.view()) {
+            w.beginObject()?;
+            w.key("Name")?;
+            w.string(t.name.view())?;
+            w.key("Value")?;
+            w.string(t.value.view())?;
+            w.endObject()?;
+        }
+        w.endArray()?;
+    }
+    match (borrow email.configurationSetName) {
+        Some(c) => {
+            w.key("ConfigurationSetName")?;
+            w.string(c.view())?;
+        }
+        null => {}
+    }
+    return w.endObject();
+}

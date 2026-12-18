@@ -1,0 +1,225 @@
+// The SES v2 client end to end, against the fake AWS of fake_aws.cee: the request's path, JSON and signature
+// (service `ses`), and SES's REST JSON errors.
+import encoding.Base64;
+import json;
+
+const MIME: StringView = "From: shop@example.com\r\nTo: ada@example.com\r\nSubject: Hi\r\n\r\nHello, Ada.\r\n";
+
+fn sesServer(responses: Vector<FakeResponse>) -> FakeAws => FakeAws.start(responses, "ses", false);
+
+fn sesOk() -> FakeResponse =>
+    FakeResponse.json(200, "{\"MessageId\":\"0100018c1f2e3d4c-11111111-2222-3333-4444-555555555555-000000\"}");
+
+fn sesBody(seen: borrow Seen) -> JsonValue => Json.parse(seen.body.view())!;
+
+fn textAt(value: borrow JsonValue, pointer: StringView) -> String => match (value.pointer(pointer)) {
+    Some(v) => String.from(v.asStr() ?? "<not text>")!,
+    null => String.from("<missing>")!,
+};
+
+fn checkSendEmail(seen: borrow Seen) -> Result<void, TestFailure> {
+    Check.equalText("POST", seen.method.view())?;
+    Check.equalText("/v2/email/outbound-emails", seen.path.view())?;
+    Check.equalText("application/json", seen.header("Content-Type"))?;
+    Check.isTrue(seen.header("Authorization").contains("/us-east-1/ses/aws4_request"), "signed for ses")?;
+    return Check.equalText("", seen.signature.view());
+}
+
+async fn sendRaw(config: borrow AwsConfig) -> Result<SesSent, AwsError> {
+    let ses = SesClient.withTls(config, null)?;
+    var email = SesEmail.raw(MIME.bytes())?;
+    email.addTo("ada@example.com")?;
+    email.addCc("grace@example.com")?;
+    email.addBcc("audit@example.com")?;
+    email.addTag("kind", "welcome")?;
+    email.addTag("tenant", "t-42")?;
+    email.configurationSetName = Some(String.from("transactional")?);
+    return await ses.sendEmail(email);
+}
+
+@test
+fn sesSendsARawEmail() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(sesOk())!;
+    let server = sesServer(responses);
+    let config = server.config();
+    let outcome = Async.run(sendRaw(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    checkSendEmail(seen[0])?;
+    let body = sesBody(seen[0]);
+    Check.equalText("<missing>", textAt(body, "/FromEmailAddress").view())?;
+    Check.equalText("ada@example.com", textAt(body, "/Destination/ToAddresses/0").view())?;
+    Check.equalText("grace@example.com", textAt(body, "/Destination/CcAddresses/0").view())?;
+    Check.equalText("audit@example.com", textAt(body, "/Destination/BccAddresses/0").view())?;
+    let data = textAt(body, "/Content/Raw/Data");
+    var decoded = Vector<u8>.create();
+    match (Base64.decode(data.bytes(), mut decoded)) {
+        Ok() => {}
+        Err(_) => { return Check.fail("the raw message isn't base64"); }
+    }
+    Check.equalText(MIME, StringView.fromUtf8(decoded.view()) ?? "")?;
+    Check.equalText("kind", textAt(body, "/EmailTags/0/Name").view())?;
+    Check.equalText("welcome", textAt(body, "/EmailTags/0/Value").view())?;
+    Check.equalText("t-42", textAt(body, "/EmailTags/1/Value").view())?;
+    Check.equalText("transactional", textAt(body, "/ConfigurationSetName").view())?;
+    match (outcome) {
+        Ok(sent) => {
+            Check.equalText("0100018c1f2e3d4c-11111111-2222-3333-4444-555555555555-000000", sent.messageId.view())?;
+        }
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+async fn sendSimple(config: borrow AwsConfig) -> Result<SesSent, AwsError> {
+    let ses = SesClient.withTls(config, null)?;
+    var email = SesEmail.simple("Shop <shop@example.com>", "Your order \"#12\"")?;
+    email.addTo("ada@example.com")?;
+    email.addReplyTo("help@example.com")?;
+    email.textBody = Some(String.from("Thanks!")?);
+    email.htmlBody = Some(String.from("<p>Thanks!</p>")?);
+    email.addHeader("List-Unsubscribe", "<https://example.com/u>")?;
+    return await ses.sendEmail(email);
+}
+
+@test
+fn sesSendsASimpleEmail() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(sesOk())!;
+    let server = sesServer(responses);
+    let config = server.config();
+    let outcome = Async.run(sendSimple(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    checkSendEmail(seen[0])?;
+    let body = sesBody(seen[0]);
+    Check.equalText("Shop <shop@example.com>", textAt(body, "/FromEmailAddress").view())?;
+    Check.equalText("help@example.com", textAt(body, "/ReplyToAddresses/0").view())?;
+    Check.equalText("Your order \"#12\"", textAt(body, "/Content/Simple/Subject/Data").view())?;
+    Check.equalText("UTF-8", textAt(body, "/Content/Simple/Subject/Charset").view())?;
+    Check.equalText("Thanks!", textAt(body, "/Content/Simple/Body/Text/Data").view())?;
+    Check.equalText("<p>Thanks!</p>", textAt(body, "/Content/Simple/Body/Html/Data").view())?;
+    Check.equalText("List-Unsubscribe", textAt(body, "/Content/Simple/Headers/0/Name").view())?;
+    Check.equalText("<missing>", textAt(body, "/Content/Raw").view())?;
+    match (outcome) {
+        Ok(_) => {}
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+@test
+fn sesMessageRejectedIsPermanent() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(
+        FakeResponse.of(400, "{\"message\":\"Email address is not verified. The following identities failed the check in region US-EAST-1: shop@example.com\"}")
+            .with("Content-Type", "application/json")
+            .with("x-amzn-RequestId", "ses-req-9")
+            .with("x-amzn-ErrorType", "MessageRejected:http://internal.amazon.com/coral/com.amazon.coral.service/"),
+    )!;
+    let server = sesServer(responses);
+    let config = server.config();
+    let outcome = Async.run(sendRaw(config));
+    let seen = server.finish();
+    Check.equalU64(1, seen.length as u64)?;
+    match (outcome) {
+        Ok(_) => { return Check.fail("a rejected email was sent"); }
+        Err(e) => {
+            Check.equalText("MessageRejected", e.code())?;
+            Check.equalU64(400, e.status() as u64)?;
+            Check.equalText("ses-req-9", e.requestId())?;
+            Check.isTrue(e.message().startsWith("Email address is not verified."), "the message")?;
+            Check.isTrue(e.isPermanent(), "permanent")?;
+            Check.isTrue(!e.isRetryable(), "not retried")?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn sesRetriesTooManyRequests() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    responses.push(
+        FakeResponse.json(429, "{\"__type\":\"TooManyRequestsException\",\"message\":\"Too many requests\"}"),
+    )!;
+    responses.push(sesOk())!;
+    let server = sesServer(responses);
+    let config = server.config();
+    let outcome = Async.run(sendRaw(config));
+    let seen = server.finish();
+    Check.equalU64(2, seen.length as u64)?;
+    signaturesOk(seen)?;
+    match (outcome) {
+        Ok(_) => {}
+        Err(e) => { return Check.fail(errorText(e).view()); }
+    }
+    return Ok();
+}
+
+@test
+fn sesThrottlingIsNotPermanent() -> Result<void, TestFailure> {
+    var responses = Vector<FakeResponse>.create();
+    for (i in 0..3) {
+        responses.push(
+            FakeResponse.json(400, "{\"message\":\"Maximum sending rate exceeded.\"}").with("x-amzn-ErrorType", "Throttling"),
+        )!;
+    }
+    let server = sesServer(responses);
+    let config = server.config();
+    let outcome = Async.run(sendRaw(config));
+    let seen = server.finish();
+    Check.equalU64(3, seen.length as u64)?;
+    match (outcome) {
+        Ok(_) => { return Check.fail("a throttled email was sent"); }
+        Err(e) => {
+            Check.equalText("Throttling", e.code())?;
+            Check.isTrue(e.isThrottling(), "throttling")?;
+            Check.isTrue(!e.isPermanent(), "not permanent")?;
+        }
+    }
+    return Ok();
+}
+
+async fn sendBad(config: borrow AwsConfig, which: u32) -> Result<SesSent, AwsError> {
+    let ses = SesClient.withTls(config, null)?;
+    if (which == 0) {
+        var email = SesEmail.simple("shop@example.com", "No body")?;
+        email.addTo("ada@example.com")?;
+        return await ses.sendEmail(email);
+    }
+    var email = SesEmail.raw(MIME.bytes())?;
+    email.addTag("bad tag", "x")?;
+    return await ses.sendEmail(email);
+}
+
+@test
+fn sesRefusesAnEmailItCannotSend() -> Result<void, TestFailure> {
+    let server = sesServer(Vector<FakeResponse>.create());
+    let config = server.config();
+    let noBody = Async.run(sendBad(config, 0));
+    let badTag = Async.run(sendBad(config, 1));
+    let seen = server.finish();
+    Check.equalU64(0, seen.length as u64)?;
+    match (noBody) {
+        Err(AwsError.Invalid(_)) => {}
+        _ => { return Check.fail("an email without a body was not refused"); }
+    }
+    match (badTag) {
+        Err(AwsError.Invalid(_)) => {}
+        _ => { return Check.fail("a tag with a space was not refused"); }
+    }
+    return Ok();
+}
+
+@test
+fn sesUsesTheEmailEndpointAndItsOwnOverride() -> Result<void, TestFailure> {
+    var config = AwsConfig.create("eu-west-1", Credentials.create(TEST_KEY, TEST_SECRET)!)!;
+    config.setServiceEndpoint("sqs", "http://127.0.0.1:1")!;
+    let tls = Some(ceetls_web.TlsConfig.client()!);
+    let ses = SesClient.withTls(config, tls)!;
+    Check.equalText("https://email.eu-west-1.amazonaws.com", ses.endpoint())?;
+    config.setServiceEndpoint("sesv2", "http://127.0.0.1:4566/")!;
+    let local = SesClient.withTls(config, null)!;
+    return Check.equalText("http://127.0.0.1:4566", local.endpoint());
+}

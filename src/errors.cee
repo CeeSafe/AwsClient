@@ -131,6 +131,16 @@ impl AwsError {
         _ => false,
     };
 
+    /// Whether sending the same request again will fail again: AWS answered with a 4xx status other than 408,
+    /// 409 and 429, and the code is not a throttling one (`MessageRejected`, `AccessDenied`, `NoSuchBucket`, …).
+    /// A network failure or a 5xx answer is not permanent.
+    public fn isPermanent(borrow this) -> bool => match (this) {
+        AwsError.Service(s) => s.status >= 400 && s.status < 500 && s.status != 408 && s.status != 409 &&
+            s.status != 429 && !isThrottlingCode(s.code.view()),
+        AwsError.Invalid(_) => true,
+        _ => false,
+    };
+
     /// Appends a full description to `out`: `NoSuchKey (HTTP 404): The specified key does not exist. (request
     /// 4442587FB7D0A2F9)` for AWS's errors, the message otherwise.
     public fn describe(borrow this, out: borrow mut String) -> Result<void, AllocError> {
